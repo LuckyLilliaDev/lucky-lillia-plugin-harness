@@ -1,0 +1,94 @@
+{
+  "name": "@luckylillia-dev/plugin-harness",
+  "version": "0.1.0",
+  "description": "An AI agent inside LuckyLillia: chat with it in QQ to read and write files, build, test and deploy plugins, and read logs",
+  "author": "linyuchen",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/LuckyLilliaDev/lucky-lillia-plugin-harness.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/types.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/types.d.ts",
+      "development": "./src/index.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "assets",
+    "lib",
+    "src",
+    "docs",
+    "vendor",
+    "webui"
+  ],
+  "engines": {
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "dev": "tsc -p . --watch",
+    "test": "vitest run",
+    "prepack": "npm run build && node scripts/vendor-sdk.mjs"
+  },
+  "keywords": [
+    "luckylillia-plugin"
+  ],
+  "dependencies": {
+    "@cordisjs/plugin-timer": "^1.1.4",
+    "@types/node": "^24.12.4",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.11"
+  },
+  "peerDependencies": {
+    "@luckylillia-dev/plugin-aiprovider": "^1.1.0",
+    "@luckylillia-dev/plugin-sdk": "^1.3.0"
+  },
+  "devDependencies": {
+    "@luckylillia-dev/plugin-aiprovider": "file:.local-deps/luckylillia-dev-plugin-aiprovider-1.1.0.tgz",
+    "@luckylillia-dev/plugin-sdk": "file:.local-deps/luckylillia-dev-plugin-sdk-1.3.0.tgz",
+    "cordis": "4.0.0-rc.11"
+  },
+  "llbot": {
+    "title": "Harness",
+    "category": "tool",
+    "description": {
+      "zh": "幸运莉莉娅 Harness，让 AI 控制框架，可编写插件，调用工具",
+      "en": "LuckyLillia Harness: let AI control the framework, write plugins, and call tools"
+    },
+    "icon": "assets/icon.png",
+    "dependencies": {
+      "@luckylillia-dev/plugin-aiprovider": "^1.1.0"
+    },
+    "service": {
+      "implements": [
+        "tools",
+        "agent"
+      ],
+      "required": [
+        "ai",
+        "bots",
+        "commands",
+        "plugins"
+      ],
+      "optional": [
+        "http",
+        "logs",
+        "webuiServer"
+      ],
+      "labels": {
+        "tools": "AI 工具",
+        "agent": "AI 助手"
+      }
+    },
+    "webui": "webui/index.js"
+  }
+}
