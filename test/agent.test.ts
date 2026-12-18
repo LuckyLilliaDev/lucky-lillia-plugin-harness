@@ -1106,4 +1106,45 @@ describe('SessionStore (JSONL persistence & recovery)', () => {
     expect(memStore.listAll()).toEqual([])
     expect(memStore.loadLatest('qq:1/private:z')).toBeUndefined()
   })
+
+  it('appends persona instructions to systemPrompt only when non-empty', () => {
+    const plain = systemPrompt({ workspace: '/tmp/ws', readonlyDirs: [] })
+    expect(plain).not.toContain('人设与风格要求')
+
+    const withPersona = systemPrompt({ workspace: '/tmp/ws', readonlyDirs: [], persona: '  你是可爱的莉莉娅，说话活泼简洁。  ' })
+    expect(withPersona).toContain('人设与风格要求')
+    expect(withPersona).toContain('你是可爱的莉莉娅，说话活泼简洁。')
+  })
+
+  it('allows overriding the entire system prompt via template with placeholders', () => {
+    const custom = systemPrompt({
+      workspace: 'C:\\bot\\ws',
+      readonlyDirs: ['C:\\docs\\a', 'C:\\docs\\b'],
+      template: '你是群聊助手。目录={{workspace}}；资料={{readonlyDirs}}',
+    })
+    expect(custom).toBe('你是群聊助手。目录=C:/bot/ws；资料=只读资料目录：C:/docs/a、C:/docs/b')
+    expect(custom).not.toContain('安全与边界')
+
+    const fallback = systemPrompt({ workspace: '/tmp/ws', readonlyDirs: [], template: '   ' })
+    expect(fallback).toContain('你是运行在 LuckyLillia 机器人框架内的 Harness')
+    expect(fallback).toContain('开发区：/tmp/ws')
+  })
+})
+
+describe('AgentSession as other plugins see it', () => {
+  it('byOwner and userId follow the running turn, and are not an owner between turns', () => {
+    const session = new AgentSession('ntqq:1/group:2', process.cwd(), 'model', {
+      send: async () => {},
+      approve: async () => ({ decision: 'allowed' }),
+    })
+    expect(session.byOwner).toBe(false)
+    expect(session.userId).toBeUndefined()
+    session.turn = { controller: new AbortController(), step: 0, tokens: 0, byOwner: true, userId: '10001' }
+    expect(session.byOwner).toBe(true)
+    expect(session.userId).toBe('10001')
+    session.turn.byOwner = false
+    expect(session.byOwner).toBe(false)
+    session.turn = undefined
+    expect(session.byOwner).toBe(false)
+  })
 })

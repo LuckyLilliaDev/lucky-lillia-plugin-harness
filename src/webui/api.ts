@@ -25,6 +25,7 @@ export interface HarnessApiDeps {
   daily: DailyBudget
   dailyBudget: () => number
   store?: SessionStore
+  prompt?: () => { template: string; defaultTemplate: string; migratedFromPersona: boolean }
 }
 
 export interface WebuiSessionSummary {
@@ -129,6 +130,14 @@ function sanitizeEvents(events: readonly SessionEvent[]): SessionEvent[] {
       const content = sanitizeContent(event.content)
       return content === event.content ? event : { ...event, content }
     }
+    if (event.type === 'assistant') {
+      const hasToolSig = event.toolCalls?.some(call => 'thoughtSignature' in call && call.thoughtSignature !== undefined)
+      if (!event.thoughtSignature && !hasToolSig) return event
+      const { thoughtSignature: _sig, ...rest } = event
+      return hasToolSig
+        ? { ...rest, toolCalls: event.toolCalls!.map(({ thoughtSignature: _callSig, ...call }) => call) }
+        : rest
+    }
     return event
   })
 }
@@ -193,6 +202,14 @@ export function createHarnessApiHandler(deps: HarnessApiDeps): (request: Request
         sessionApproval: def.sessionApproval !== false,
       }))
       return Response.json({ success: true, data: { tools: list } })
+    }
+
+    if (pathname === '/api/harness/prompt' && method === 'GET') {
+      const info = deps.prompt?.()
+      return Response.json({
+        success: true,
+        data: info ?? { template: '', defaultTemplate: '', migratedFromPersona: false },
+      })
     }
 
     if (pathname === '/api/harness/status' && method === 'GET') {

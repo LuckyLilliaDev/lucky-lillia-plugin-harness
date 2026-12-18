@@ -189,7 +189,7 @@ export async function compactSession(
   const output = result.usage?.output ?? estimateTokens(result.text)
   session.usage.input += input
   session.usage.output += output
-  await deps.daily.add(input + output)
+  await deps.daily.add(input + output, { input, output, model: result.model || deps.settings().model || session.model })
 
   const summary = result.text.trim()
   if (!summary) return { compacted: false }

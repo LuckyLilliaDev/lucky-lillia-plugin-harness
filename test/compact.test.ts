@@ -301,13 +301,14 @@ describe('messagesOf() with compaction', () => {
     expect(msgs[3]).toEqual({
       role: 'tool',
       toolCallId: 'c1',
+      name: 'read',
       content: [
         { type: 'text', text: 'earlier tool output' },
         { type: 'text', text: '[较早的图片已省略]' },
       ],
     })
     expect(msgs[5]).toEqual({ role: 'user', content: latestUserParts })
-    expect(msgs[7]).toEqual({ role: 'tool', toolCallId: 'c2', content: latestToolParts })
+    expect(msgs[7]).toEqual({ role: 'tool', toolCallId: 'c2', name: 'read', content: latestToolParts })
 
     // Original event arrays must not be mutated
     expect(oldUserParts[1].type).toBe('image')

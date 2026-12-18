@@ -445,7 +445,8 @@ interface ToolService {
 
 ## 10. 权限与审批
 
-- **谁能用**：harness 的命令声明 `authority: 'owner'`，复用框架命令设置里的 owners，不另设管理员名单。
+- **谁能用**：harness 的命令声明 `authority: 'owner'`，复用框架命令设置里的 owners，不另设管理员名单。判断某人是不是主人时调用 `ctx.commands.isOwner()`；旧版框架没有这个方法时，才按同样规则读取 owners 列表。
+- **给其他插件的工具**：`AgentSession.byOwner` 表示当前这一轮回答的消息是否都来自主人（没有正在进行的回合时为 `false`），`AgentSession.userId` 是当前在回答的发送者。其他插件的工具可以据此决定是否要审批，例如主人发起的直接执行，其他人发起的走 `ask`。
 - **策略**：每个工具有默认策略，配置可按工具名覆盖：`allow`（直接执行）、`ask`（等 owner 确认）、`deny`（直接拒绝）。
 - **流程**：
   1. 在聊天里发出审批请求，附一个短编号，写清楚要做什么。

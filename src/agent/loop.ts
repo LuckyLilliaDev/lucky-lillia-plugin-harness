@@ -1,9 +1,9 @@
 import type { AiError, AiProvider, ChatMessage, ChatResult, ReasoningEffort, ToolCall } from '../ai.js'
 import type { ToolService } from '../tools-service/index.js'
-import type { ToolResult } from '../types.js'
+import type { ToolDefinition, ToolResult } from '../types.js'
 import { DailyBudget, estimateInput, estimateTokens } from './budget.js'
 import { compactSession } from './compact.js'
-import type { AgentSession, TurnEndReason } from './session.js'
+import type { AgentSession, QueuedMessage, ReplyRef, TurnEndReason } from './session.js'
 
 export interface LoopSettings {
   ai?: string
@@ -26,6 +26,8 @@ export interface LoopDeps {
   daily: DailyBudget
   /** Restricts the session to read-only tools (e.g. group chats) */
   readonlyOnly?: (session: AgentSession) => boolean
+  /** Fine-grained per-tool filter for this session (takes precedence over readonlyOnly when provided) */
+  allowTool?: (session: AgentSession, tool: ToolDefinition) => boolean
   /** Waits before a retry; swapped by tests */
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }
@@ -36,6 +38,8 @@ export interface TurnOutcome {
   text: string
   steps: number
   tokens: number
+  /** The incoming message this final answer corresponds to */
+  reply?: ReplyRef
 }
 
 const RETRYABLE = new Set(['rate-limit', 'timeout', 'server', 'network'])
@@ -75,9 +79,19 @@ function aiErrorText(error: unknown): string {
   return `${kinds[error.kind] ?? 'AI 出错'}：${error.message}`
 }
 
+function effectiveSettings(session: AgentSession, base: LoopSettings): LoopSettings {
+  const override = session.modelOverride
+  if (!override) return base
+  return {
+    ...base,
+    ai: override.ai !== undefined ? (override.ai || undefined) : base.ai,
+    model: override.model !== undefined ? (override.model || undefined) : base.model,
+    reasoningEffort: override.reasoningEffort !== undefined ? override.reasoningEffort : base.reasoningEffort,
+  }
+}
+
 /** The answer of one request, through streamChat: abortable, with the provider's per-piece timeout */
-async function request(ai: AiProvider, messages: ChatMessage[], tools: ReturnType<ToolService['specs']>, deps: LoopDeps, signal: AbortSignal): Promise<ChatResult> {
-  const settings = deps.settings()
+async function request(ai: AiProvider, messages: ChatMessage[], tools: ReturnType<ToolService['specs']>, settings: LoopSettings, signal: AbortSignal): Promise<ChatResult> {
   let result: ChatResult | undefined
   for await (const chunk of ai.streamChat(messages, {
     ai: settings.ai || undefined,
@@ -122,25 +136,40 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
   let repeats = 0
   const finish = (reason: TurnEndReason, text: string): TurnOutcome => {
     session.log({ type: 'turn/end', reason })
-    return { reason, text, steps: turn.step, tokens: turn.tokens }
+    return { reason, text, steps: turn.step, tokens: turn.tokens, ...turn.reply ? { reply: turn.reply } : {} }
   }
   const used = () => `本轮用了 ${turn.step} 步、约 ${turn.tokens} token`
+  const isQueuedMessage = (item: unknown): item is QueuedMessage =>
+    typeof item === 'object' && item !== null && !Array.isArray(item) && 'content' in item
 
   while (true) {
     if (signal.aborted) return finish('stopped', '已停止')
-    const settings = deps.settings()
+    const settings = effectiveSettings(session, deps.settings())
     if (turn.step >= settings.maxSteps) return finish('max-steps', `到了每轮 ${settings.maxSteps} 步的上限，先停在这里。${used()}。回复“继续”接着做`)
-    // Messages that came during the turn join it before the next request
-    for (const text of session.queue.splice(0)) session.log({ type: 'user', content: text })
+    // Messages that came during the turn join it before the next request, updating reply target only when consumed
+    for (const item of session.queue.splice(0)) {
+      if (isQueuedMessage(item)) {
+        session.log({ type: 'user', content: item.content })
+        if (item.reply) turn.reply = item.reply
+        if (item.userId !== undefined) turn.userId = item.userId
+        if (item.userName !== undefined) turn.userName = item.userName
+      } else {
+        session.log({ type: 'user', content: item })
+      }
+    }
 
     let history = session.messages()
     let messages: ChatMessage[] = [{ role: 'system', content: deps.system(session) }, ...history]
-    const specs = deps.readonlyOnly?.(session) ? deps.tools.specs(def => !!def.readonly) : deps.tools.specs()
+    const specs = deps.allowTool
+      ? deps.tools.specs(def => deps.allowTool!(session, def))
+      : deps.readonlyOnly?.(session)
+        ? deps.tools.specs(def => !!def.readonly)
+        : deps.tools.specs()
     let last = session.lastUsage
     let estimate = estimateInput(messages, specs, last && { tokens: last.tokens, since: history.slice(last.messages) })
     if (settings.contextWindow && settings.compactAt && settings.compactAt > 0 && estimate >= settings.contextWindow * settings.compactAt) {
       try {
-        const compacted = await compactSession(session, deps, signal)
+        const compacted = await compactSession(session, { ...deps, settings: () => settings }, signal)
         if (signal.aborted) return finish('stopped', '已停止')
         if (compacted.compacted) {
           history = session.messages()
@@ -161,7 +190,7 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
     let result: ChatResult | undefined
     for (let attempt = 0; ; attempt++) {
       try {
-        result = await request(deps.ai(), messages, specs, deps, signal)
+        result = await request(deps.ai(), messages, specs, settings, signal)
         break
       } catch (error) {
         if (signal.aborted) return finish('stopped', '已停止')
@@ -179,12 +208,13 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
     turn.tokens += input + output
     session.usage.input += input
     session.usage.output += output
-    await deps.daily.add(input + output)
+    await deps.daily.add(input + output, { input, output, model: result.model || settings.model || session.model })
     const calls = result.toolCalls ?? []
     session.log({
       type: 'assistant',
       content: result.text,
       ...result.reasoning ? { reasoning: result.reasoning } : {},
+      ...result.thoughtSignature ? { thoughtSignature: result.thoughtSignature } : {},
       ...calls.length ? { toolCalls: calls } : {},
       usage: { input, output },
     })
@@ -192,7 +222,7 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
     session.lastUsage = { tokens: input + output, messages: session.messages().length }
 
     if (!calls.length) {
-      if (!session.queue.length) return finish('done', result.text.trim() || '（AI 没有回复内容）')
+      if (!session.queue.length) return finish('done', result.text.trim())
       // Someone wrote while the answer was being written: send it, then go on with what they wrote
       if (result.text.trim()) await session.send(result.text.trim()).catch(() => {})
       continue

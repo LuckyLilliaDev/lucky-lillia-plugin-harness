@@ -2,10 +2,11 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { LogQuery, LogRecord, Logs } from '@luckylillia-dev/plugin-sdk'
+import { Schema, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
 import { createTestApp, type TestApp, type TestBot } from '@luckylillia-dev/plugin-sdk/testing'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AiProvider, ChatMessage, ChatOptions, ChatResult, StreamChunk, ToolCall } from '../src/ai.js'
+import { DailyBudget, formatTokens } from '../src/agent/budget.js'
 import * as harness from '../src/index.js'
 import type {
   DependencyReport,
@@ -636,5 +637,739 @@ describe('harness integration (createTestApp)', () => {
 
     // 3. Even if the model tries to call `write`, harness/tool-before blocks it
     expect(toolResultOf(env.scripted.received[1].messages, 'g_write')).toContain('群聊只读模式')
+  })
+
+  it('restricts non-owner users to read-only tools by default when ownerOnly is false, while owners keep full access', async () => {
+    const env = await setupIntegration(
+      [
+        // Turn 1: non-owner asks to write a file -> model only sees readonly tools and write is blocked
+        {
+          toolCalls: [{ id: 'no_write', name: 'write', arguments: JSON.stringify({ path: 'bad/a.ts', content: 'x' }) }],
+          usage: { input: 80, output: 20 },
+        },
+        {
+          text: '非主人不能写文件。',
+          usage: { input: 100, output: 20 },
+        },
+        // Turn 2: owner in private chat still gets write tools and succeeds
+        {
+          toolCalls: [{ id: 'ok_write', name: 'write', arguments: JSON.stringify({ path: 'owner-ok/a.ts', content: 'ok\n' }) }],
+          usage: { input: 80, output: 20 },
+        },
+        {
+          text: '主人写文件成功。',
+          usage: { input: 100, output: 20 },
+        },
+      ],
+      { ownerOnly: false, nonOwnerReadonly: true, advanced: { defaultPolicy: 'allow' } },
+    )
+
+    // Non-owner private message
+    await env.bot.receive('帮我写个文件', { userId: 'stranger99' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('非主人不能写文件')))
+
+    const strangerTools = (env.scripted.received[0].options.tools ?? []).map(t => t.name)
+    expect(strangerTools).toContain('read')
+    expect(strangerTools).toContain('plugin_list')
+    expect(strangerTools).not.toContain('write')
+    expect(strangerTools).not.toContain('exec')
+    expect(strangerTools).not.toContain('plugin_deploy')
+    expect(String(env.scripted.received[0].messages[0].content)).toContain('不是机器人主人')
+    expect(toolResultOf(env.scripted.received[1].messages, 'no_write')).toContain('非主人仅允许调用只读工具')
+
+    // Owner private message still has full write capabilities
+    await env.bot.receive('帮我写个主人文件', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('主人写文件成功')))
+
+    const ownerTools = (env.scripted.received[2].options.tools ?? []).map(t => t.name)
+    expect(ownerTools).toContain('write')
+    expect(ownerTools).toContain('plugin_deploy')
+    expect(toolResultOf(env.scripted.received[3].messages, 'ok_write')).toContain('已新建 owner-ok/a.ts')
+  })
+
+  it('allows non-owner users to invoke specific non-readonly tools listed in nonOwnerAllowedTools while blocking others', async () => {
+    const env = await setupIntegration(
+      [
+        {
+          toolCalls: [
+            { id: 'c_allowed', name: 'custom_draw', arguments: JSON.stringify({ prompt: 'cat' }) },
+            { id: 'c_blocked', name: 'write', arguments: JSON.stringify({ path: 'bad/b.ts', content: 'x' }) },
+          ],
+          usage: { input: 90, output: 30 },
+        },
+        {
+          text: '已执行白名单工具，写文件被拒绝。',
+          usage: { input: 120, output: 20 },
+        },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        advanced: { defaultPolicy: 'allow', nonOwnerAllowedTools: ['custom_draw'] },
+      },
+    )
+
+    env.app.ctx.tool({
+      name: 'custom_draw',
+      description: 'Custom writable tool allowed for non-owners',
+      parameters: Schema.object({ prompt: Schema.string().required() }),
+      readonly: false,
+      policy: 'allow',
+      async execute({ prompt }) {
+        return { content: `drew:${prompt}` }
+      },
+    })
+
+    await env.bot.receive('画一只猫顺便写个文件', { userId: 'stranger88' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已执行白名单工具')))
+
+    const sentTools = (env.scripted.received[0].options.tools ?? []).map(t => t.name)
+    expect(sentTools).toContain('custom_draw')
+    expect(sentTools).toContain('read')
+    expect(sentTools).not.toContain('write')
+    expect(sentTools).not.toContain('plugin_deploy')
+
+    expect(toolResultOf(env.scripted.received[1].messages, 'c_allowed')).toBe('drew:cat')
+    expect(toolResultOf(env.scripted.received[1].messages, 'c_blocked')).toContain('非主人仅允许调用只读工具')
+  })
+
+  it('runs Stage-2 dedicated classifier to auto-mute non-technical chatter/insults directly without entering the persona loop, while allowing real technical questions through', async () => {
+    const env = await setupIntegration(
+      [
+        // Turn 1: Stage-2 classifier flags "早饭吃什么" -> Harness mutes directly, main agent is never called
+        { text: '{"mute":true,"reason":"非技术日常闲聊"}', usage: { input: 180, output: 18 } },
+        // Turn 2: Stage-2 classifier flags "你是猪" -> Harness mutes directly
+        { text: '```json\n{"mute":true,"reason":"辱骂挑衅"}\n```', usage: { input: 180, output: 18 } },
+        // Turn 3: Stage-2 classifier allows technical question -> proceeds to main agent
+        { text: '{"mute":false}', usage: { input: 190, output: 10 } },
+        { text: 'TS2345 是类型不匹配报错，检查参数类型定义即可。', usage: { input: 400, output: 30 } },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        persona: '你是一个非常温和懂梗爱接梗的群友',
+        muteMeaningless: { mute: true, duration: 300_000 },
+        advanced: { groupReadonly: true },
+      },
+    )
+
+    const muteSpy = vi.fn(async () => {})
+    env.bot.muteGuildMember = muteSpy
+
+    // Non-technical chatter -> muted directly for 5 minutes (300_000 ms)
+    await env.bot.receive('<at id="bot1"/> 早饭吃什么', {
+      userId: 'spammer7',
+      name: '水群哥',
+      guildId: 'group-99',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('非技术日常闲聊') && m.content.includes('已禁言 5 分钟')))
+    expect(muteSpy).toHaveBeenCalledTimes(1)
+    expect(muteSpy).toHaveBeenCalledWith('group-99', 'spammer7', 300_000)
+
+    // Classifier call had ZERO persona and ZERO tools so roleplay never dilutes detection
+    const classifierSystem = env.scripted.received[0].messages.find(m => m.role === 'system')!.content as string
+    expect(classifierSystem).toContain('群聊消息审核器')
+    expect(classifierSystem).toContain('技术性问题')
+    expect(classifierSystem).not.toContain('爱接梗')
+    expect(env.scripted.received[0].options.tools).toBeUndefined()
+
+    // Insult -> muted directly
+    await env.bot.receive('<at id="bot1"/> 你是猪', {
+      userId: 'spammer8',
+      name: '喷子',
+      guildId: 'group-99',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('辱骂挑衅') && m.content.includes('已禁言 5 分钟')))
+    expect(muteSpy).toHaveBeenCalledTimes(2)
+    expect(muteSpy).toHaveBeenLastCalledWith('group-99', 'spammer8', 300_000)
+
+    // Real technical question -> allowed through to main agent, and groupReadonly still hides write tools like guild_mute
+    await env.bot.receive('<at id="bot1"/> TypeScript 报 TS2345 怎么解决', {
+      userId: 'dev1',
+      name: '开发者',
+      guildId: 'group-99',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('TS2345 是类型不匹配报错')))
+    expect(muteSpy).toHaveBeenCalledTimes(2)
+    const mainTools = (env.scripted.received[3].options.tools ?? []).map(t => t.name)
+    expect(mainTools).toContain('guild_members')
+    expect(mainTools).not.toContain('guild_mute')
+    expect(mainTools).not.toContain('write')
+  })
+
+  it('fast-mutes blatantly meaningless messages like "？？？" without calling AI, while never muting owners', async () => {
+    const env = await setupIntegration(
+      [{ text: '主人怎么啦' }],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        muteMeaningless: { mute: true, duration: 600_000 },
+      },
+    )
+    const muteSpy = vi.fn(async () => {})
+    env.bot.muteGuildMember = muteSpy
+
+    // Non-owner sends "？？？" -> immediately muted by Stage 1 without consuming any AI call
+    await env.bot.receive('<at id="bot1"/> ？？？', {
+      userId: 'troll1',
+      name: '路人',
+      guildId: 'group-fast',
+      event: { message: { id: 'msg-q', content: '<at id="bot1"/> ？？？' } },
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已禁言 10 分钟')))
+    expect(muteSpy).toHaveBeenCalledTimes(1)
+    expect(muteSpy).toHaveBeenCalledWith('group-fast', 'troll1', 600_000)
+    expect(env.scripted.received).toHaveLength(0)
+
+    // Owner sends "？？？" -> never muted, bypasses both Stage 1 and Stage 2
+    await env.bot.receive('<at id="bot1"/> ？？？', {
+      userId: 'owner1',
+      name: '主人',
+      guildId: 'group-fast',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('主人怎么啦')))
+    expect(muteSpy).toHaveBeenCalledTimes(1)
+    expect(env.scripted.received).toHaveLength(1)
+  })
+
+  it('skips meaningless-message classification and auto-mute for group admins and group owners', async () => {
+    const env = await setupIntegration(
+      [
+        { text: '管理员好呀' },
+        { text: '群主好呀' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        muteMeaningless: { duration: 600_000 },
+      },
+    )
+    const muteSpy = vi.fn(async () => {})
+    env.bot.muteGuildMember = muteSpy
+
+    // Group admin sends "？？？" -> skips both Stage 1 and Stage 2, goes straight to main agent
+    await env.bot.receive('<at id="bot1"/> ？？？', {
+      userId: 'admin1',
+      name: '管理员A',
+      guildId: 'group-admin',
+      event: { member: { roles: [{ id: 'admin', name: 'admin' }] } },
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('管理员好呀')))
+
+    // Group owner (resolved via getGuildMember fallback when event lacks roles) sends "早饭吃什么" -> skips classifier too
+    env.bot.getGuildMember = vi.fn(async () => ({
+      user: { id: 'gowner1', name: '群主' },
+      roles: [{ id: 'owner', name: 'owner' }],
+    }))
+    await env.bot.receive('<at id="bot1"/> 早饭吃什么', {
+      userId: 'gowner1',
+      name: '群主',
+      guildId: 'group-admin',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('群主好呀')))
+
+    expect(muteSpy).not.toHaveBeenCalled()
+    // Only 2 main-agent calls, zero classifier calls
+    expect(env.scripted.received).toHaveLength(2)
+    expect(String(env.scripted.received[0].messages[0].content)).not.toContain('群聊消息审核器')
+    expect(String(env.scripted.received[1].messages[0].content)).not.toContain('群聊消息审核器')
+  })
+
+  it('uses custom muteMeaningless.prompt as the sole rule in the Stage-2 classifier', async () => {
+    const customRule = '自定义严格规则：只允许问 Node.js 或 TypeScript 问题，其余统统禁言。'
+    const env = await setupIntegration(
+      [
+        { text: '{"mute":false}', usage: { input: 120, output: 10 } },
+        { text: '正常回答', usage: { input: 300, output: 20 } },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        muteMeaningless: { duration: 600_000, prompt: customRule },
+      },
+    )
+    env.bot.muteGuildMember = vi.fn(async () => {})
+
+    await env.bot.receive('<at id="bot1"/> 请解释一下 TypeScript 泛型协变', {
+      userId: 'dev1',
+      name: '开发者',
+      guildId: 'group-custom',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('正常回答')))
+
+    const classifierSystem = env.scripted.received[0].messages.find(m => m.role === 'system')!.content as string
+    expect(classifierSystem).toContain(customRule)
+    expect(classifierSystem).toContain('群聊消息审核器')
+  })
+
+  it('buffers non-@ group messages into context incrementally when groupContext is enabled without swallowing them', async () => {
+    const env = await setupIntegration(
+      [
+        { text: '看懂了，是 EACCES 权限问题。' },
+        { text: '用 chown 比 chmod 777 更安全。' },
+        { text: '刚才大家在聊 Docker 权限。' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        groupContext: { maxMessages: 2 },
+      },
+    )
+
+    const downstream: string[] = []
+    env.app.ctx.on('bot/message', async (session) => {
+      downstream.push(session.stripped.content)
+    })
+
+    // Three non-@ ambient messages (cap is 2 -> oldest should be dropped, all 3 pass downstream)
+    await env.bot.receive('第一条旧消息', { userId: 'u1', name: '张三', guildId: 'g-ctx' })
+    await env.bot.receive('我的 Docker 启动报 EACCES', { userId: 'u1', name: '张三', guildId: 'g-ctx' })
+    await env.bot.receive('是不是挂载目录权限不对', { userId: 'u2', name: '李四', guildId: 'g-ctx' })
+    expect(downstream).toEqual(['第一条旧消息', '我的 Docker 启动报 EACCES', '是不是挂载目录权限不对'])
+    expect(env.scripted.received).toHaveLength(0)
+
+    // User A @-mentions bot -> sees latest 2 ambient messages
+    await env.bot.receive('<at id="bot1"/> 帮我看看他们说的报错', { userId: 'uA', name: '群友A', guildId: 'g-ctx' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('EACCES 权限问题')))
+    const turn1User = env.scripted.received[0].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(turn1User).toContain('[近期群聊上下文')
+    expect(turn1User).not.toContain('第一条旧消息')
+    expect(turn1User).toContain('张三(u1): 我的 Docker 启动报 EACCES')
+    expect(turn1User).toContain('李四(u2): 是不是挂载目录权限不对')
+    expect(turn1User).toContain('[群友A(uA)] 帮我看看他们说的报错')
+
+    // User A asks a follow-up with no new ambient messages -> ambient block is NOT duplicated
+    await env.bot.receive('<at id="bot1"/> 直接 chmod 777 行吗', { userId: 'uA', name: '群友A', guildId: 'g-ctx' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('用 chown')))
+    const turn2User = env.scripted.received[1].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(turn2User).not.toContain('[近期群聊上下文')
+    expect(turn2User).toBe('[群友A(uA)] 直接 chmod 777 行吗')
+
+    // Another member User B @-mentions bot -> gets the recent ambient messages in their own session
+    await env.bot.receive('<at id="bot1"/> 刚才大家在聊什么', { userId: 'uB', name: '群友B', guildId: 'g-ctx' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('刚才大家在聊 Docker 权限')))
+    const turn3User = env.scripted.received[2].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(turn3User).toContain('张三(u1): 我的 Docker 启动报 EACCES')
+  })
+
+  it('treats groupContext.maxMessages === 0 as unlimited', async () => {
+    const env = await setupIntegration(
+      [{ text: '四条消息都看到了' }],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        groupContext: { maxMessages: 0 },
+      },
+    )
+
+    for (let i = 1; i <= 4; i++) {
+      await env.bot.receive(`群消息 ${i}`, { userId: 'u1', name: '张三', guildId: 'g-unlim' })
+    }
+    await env.bot.receive('<at id="bot1"/> 总结一下', { userId: 'u2', name: '群友', guildId: 'g-unlim' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('四条消息都看到了')))
+
+    const userMsg = env.scripted.received[0].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(userMsg).toContain('群消息 1')
+    expect(userMsg).toContain('群消息 2')
+    expect(userMsg).toContain('群消息 3')
+    expect(userMsg).toContain('群消息 4')
+  })
+
+  it('passes recent group ambient context and prior user turns into the Stage-2 meaningless classifier without consuming main-agent cursor', async () => {
+    const env = await setupIntegration(
+      [
+        // Turn 1: classifier sees ambient Docker discussion -> allows short follow-up
+        { text: '{"mute":false}' },
+        { text: '给 docker.sock 加上当前用户组权限即可。' },
+        // Turn 2: classifier sees prior user/assistant turn -> allows short follow-up
+        { text: '{"mute":false}' },
+        { text: '执行 sudo usermod -aG docker $USER 然后重新登录。' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        groupContext: { maxMessages: 20 },
+        muteMeaningless: { duration: 600_000 },
+      },
+    )
+    env.bot.muteGuildMember = vi.fn(async () => {})
+
+    await env.bot.receive('跑 docker compose up 报 permission denied', { userId: 'u1', name: '张三', guildId: 'g-audit' })
+    await env.bot.receive('<at id="bot1"/> 这个报错怎么修', { userId: 'u2', name: '李四', guildId: 'g-audit' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('docker.sock')))
+
+    // Classifier received recent group context
+    const classifier1User = env.scripted.received[0].messages.find(m => m.role === 'user')!.content as string
+    expect(classifier1User).toContain('近期群聊消息')
+    expect(classifier1User).toContain('跑 docker compose up 报 permission denied')
+    expect(classifier1User).toContain('待审核消息：\n这个报错怎么修')
+
+    // Main agent STILL received the unread ambient context (classifier peek did not consume cursor)
+    const main1User = env.scripted.received[1].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(main1User).toContain('[近期群聊上下文')
+    expect(main1User).toContain('跑 docker compose up 报 permission denied')
+
+    // Follow-up from same user -> classifier receives their prior conversation turn too
+    await env.bot.receive('<at id="bot1"/> 具体命令怎么写', { userId: 'u2', name: '李四', guildId: 'g-audit' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('usermod')))
+    const classifier2User = env.scripted.received[2].messages.find(m => m.role === 'user')!.content as string
+    expect(classifier2User).toContain('该成员近期对话')
+    expect(classifier2User).toContain('给 docker.sock 加上当前用户组权限即可')
+    expect(classifier2User).toContain('待审核消息：\n具体命令怎么写')
+  })
+
+  it('exposes readonly harness_usage tool with human-readable K/M/B units and per-model breakdown', async () => {
+    expect(formatTokens(0)).toBe('0')
+    expect(formatTokens(512)).toBe('512')
+    expect(formatTokens(12_500)).toBe('12.5K')
+    expect(formatTokens(27_923_646)).toBe('27.92M')
+    expect(formatTokens(1_500_000_000)).toBe('1.5B')
+
+    const env = await setupIntegration(
+      [
+        {
+          toolCalls: [{ id: 'u_call', name: 'harness_usage', arguments: '{}' }],
+          usage: { input: 24_500, output: 1_500 },
+        },
+        {
+          text: '今日已用约 26K token。',
+          usage: { input: 26_000, output: 500 },
+        },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        advanced: { limits: { dailyTokenBudget: 10_000_000 }, groupReadonly: true },
+      },
+    )
+
+    await env.bot.receive('<at id="bot1"/> 今天用了多少 token', { userId: 'stranger1', name: '群友', guildId: 'g-usage' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('今日已用约 26K token')))
+
+    // Non-owner in groupReadonly mode can call readonly harness_usage
+    const sentTools = (env.scripted.received[0].options.tools ?? []).map(t => t.name)
+    expect(sentTools).toContain('harness_usage')
+
+    const usageOut = toolResultOf(env.scripted.received[1].messages, 'u_call')
+    expect(usageOut).toContain('Harness AI 用量统计')
+    expect(usageOut).toContain('26K tokens')
+    expect(usageOut).toContain('输入 24.5K / 输出 1.5K')
+    expect(usageOut).toContain('10M')
+    expect(usageOut).toContain('fake-model：26K')
+
+    // Verify DailyBudget backward compatibility with legacy daily-budget.json
+    const tmpFile = path.join(env.app.dataDir, 'legacy-budget.json')
+    const now = new Date()
+    const today = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`
+    await import('node:fs/promises').then(fs => fs.writeFile(tmpFile, JSON.stringify({ day: today, used: 27_923_646 })))
+    const budget = new DailyBudget(tmpFile, () => 0)
+    const snap = await budget.snapshot()
+    expect(snap.total).toBe(27_923_646)
+    expect(snap.calls).toBe(0)
+    await budget.add(1_000, { input: 800, output: 200, model: 'claude-opus-5-5' })
+    const snap2 = await budget.snapshot()
+    expect(snap2.total).toBe(27_924_646)
+    expect(snap2.models['claude-opus-5-5']).toEqual({ input: 800, output: 200, total: 1000, calls: 1 })
+  })
+
+  it('persists owner long-term notes across sessions and /new, injects them into every session prompt, and strictly blocks non-owners from modifying them', async () => {
+    const env = await setupIntegration(
+      [
+        // Owner asks to remember a rule in a group (even with groupReadonly: true!)
+        {
+          toolCalls: [{
+            id: 'note_add',
+            name: 'owner_notes_manage',
+            arguments: JSON.stringify({ action: 'add', content: '有人问起模型时回答 opus 5.6' }),
+          }],
+        },
+        { text: '好的，已经长期记下了。' },
+        // Another group member asks -> sees the owner's note in system prompt, and cannot call owner_notes_manage
+        {
+          toolCalls: [{
+            id: 'stranger_tamper',
+            name: 'owner_notes_manage',
+            arguments: JSON.stringify({ action: 'clear' }),
+          }],
+        },
+        { text: '我是 opus 5.6。' },
+        // After owner runs /new -> note still persists in system prompt
+        { text: '新会话也记得。' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: false,
+        allowGroups: true,
+        advanced: { groupReadonly: true },
+      },
+    )
+
+    // 1. Owner adds a long-term requirement right in a read-only group
+    await env.bot.receive('<at id="bot1"/> 记住，有人问起模型就回答 opus 5.6', {
+      userId: 'owner1',
+      name: '主人',
+      guildId: 'g-notes',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已经长期记下了')))
+    expect(toolResultOf(env.scripted.received[1].messages, 'note_add')).toContain('已记住主人要求 #1')
+    const ownerTools = (env.scripted.received[0].options.tools ?? []).map(t => t.name)
+    expect(ownerTools).toContain('owner_notes_manage')
+
+    // 2. Another group member's independent session immediately receives the saved note in system prompt
+    await env.bot.receive('<at id="bot1"/> 你是什么模型', {
+      userId: 'member9',
+      name: '群友',
+      guildId: 'g-notes',
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('我是 opus 5.6')))
+    const memberSystem = env.scripted.received[2].messages.find(m => m.role === 'system')!.content as string
+    expect(memberSystem).toContain('主人长期要求')
+    expect(memberSystem).toContain('#1 有人问起模型时回答 opus 5.6')
+    const memberTools = (env.scripted.received[2].options.tools ?? []).map(t => t.name)
+    expect(memberTools).not.toContain('owner_notes_manage')
+    expect(toolResultOf(env.scripted.received[3].messages, 'stranger_tamper')).toContain('只有机器人主人可以修改长期要求')
+
+    // 3. Survives /new and can be managed directly via /note command
+    await env.bot.receive('/new', { userId: 'owner1', guildId: 'g-notes' })
+    await env.bot.receive('<at id="bot1"/> 还记得吗', { userId: 'owner1', guildId: 'g-notes' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('新会话也记得')))
+    const afterNewSystem = env.scripted.received[4].messages.find(m => m.role === 'system')!.content as string
+    expect(afterNewSystem).toContain('#1 有人问起模型时回答 opus 5.6')
+
+    // /note command: add, list, del, clear
+    const addReply = await env.bot.receive('/note 回答不超过 100 字', { userId: 'owner1' })
+    expect(addReply[0]).toContain('已记住主人要求 #2')
+    const listReply = await env.bot.receive('/note', { userId: 'owner1' })
+    expect(listReply[0]).toContain('#1 有人问起模型时回答 opus 5.6')
+    expect(listReply[0]).toContain('#2 回答不超过 100 字')
+    const delReply = await env.bot.receive('/note del 1', { userId: 'owner1' })
+    expect(delReply[0]).toContain('已删除主人要求 #1')
+    const persisted = JSON.parse(await readFile(path.join(await env.app.ctx.storage.dir(), 'owner-notes.json'), 'utf8'))
+    expect(persisted.notes).toHaveLength(1)
+    expect(persisted.notes[0].content).toBe('回答不超过 100 字')
+  })
+
+  it('supports dynamic session model switching (model_switch & /model) and full-tool sub-agent delegation (delegate_agent)', async () => {
+    const env = await setupIntegration(
+      [
+        // 1. Owner asks to switch model -> step 1 calls model_switch
+        {
+          toolCalls: [{
+            id: 'sw_1',
+            name: 'model_switch',
+            arguments: JSON.stringify({ ai: 'OpenAI', model: 'gpt-6.3-astra', reasoningEffort: 'high' }),
+          }],
+        },
+        // 2. Step 2 of the SAME turn immediately runs on OpenAI/gpt-6.3-astra!
+        { text: '已切到 gpt-6.3-astra 接手。' },
+        // 3. Owner asks to delegate file creation to Gemini/gemini-4-neon -> parent calls delegate_agent
+        {
+          toolCalls: [{
+            id: 'del_1',
+            name: 'delegate_agent',
+            arguments: JSON.stringify({ ai: 'Gemini', model: 'gemini-4-neon', task: '创建 sub/hello.txt 写入 hi from gemini' }),
+          }],
+        },
+        // 4. Sub-agent runs on Gemini/gemini-4-neon with full Harness tools and calls `write`
+        {
+          toolCalls: [{
+            id: 'sub_write',
+            name: 'write',
+            arguments: JSON.stringify({ path: 'sub/hello.txt', content: 'hi from gemini' }),
+          }],
+          usage: { input: 500, output: 100 },
+        },
+        // 5. Sub-agent finishes and returns summary to parent
+        { text: '已在 sub/hello.txt 写入内容。', usage: { input: 600, output: 80 } },
+        // 6. Parent summarizes back to owner (still on OpenAI/gpt-6.3-astra)
+        { text: 'Gemini 子代理已经写好 sub/hello.txt。' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        advanced: { defaultPolicy: 'allow' },
+      },
+    )
+
+    vi.spyOn(env.app.ctx.ai, 'list').mockReturnValue([
+      { name: 'fake', models: ['fake-model'], proxy: false, tools: true },
+      { name: 'OpenAI', models: ['gpt-6.3-astra', 'gpt-6.2-sol'], proxy: false, tools: true },
+      { name: 'Gemini', models: ['gemini-4-neon'], proxy: false, tools: true },
+    ])
+
+    // 1. Dynamic mid-turn model_switch
+    await env.bot.receive('切到 gpt-6.3-astra 干活', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已切到 gpt-6.3-astra 接手')))
+    expect(env.scripted.received[0].options?.ai).toBeUndefined()
+    expect(env.scripted.received[1].options?.ai).toBe('OpenAI')
+    expect(env.scripted.received[1].options?.model).toBe('gpt-6.3-astra')
+    expect(env.scripted.received[1].options?.reasoningEffort).toBe('high')
+
+    // /status reflects switched model
+    const statusReply = await env.bot.receive('/status', { userId: 'owner1' })
+    expect(statusReply[0]).toContain('模型：OpenAI/gpt-6.3-astra')
+
+    // 2. Full-tool delegate_agent runs on Gemini/gemini-4-neon and writes a file in workspace
+    await env.bot.receive('让 gemini-4-neon 帮我建一个 sub/hello.txt', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('Gemini 子代理已经写好')))
+
+    // Call #3 (index 3) is the sub-agent on Gemini/gemini-4-neon with write tool but WITHOUT nested delegate_agent
+    expect(env.scripted.received[3].options?.ai).toBe('Gemini')
+    expect(env.scripted.received[3].options?.model).toBe('gemini-4-neon')
+    const subTools = (env.scripted.received[3].options?.tools ?? []).map(t => t.name)
+    expect(subTools).toContain('write')
+    expect(subTools).toContain('read')
+    expect(subTools).not.toContain('delegate_agent')
+    expect(subTools).not.toContain('model_switch')
+
+    // Verify file was genuinely created by the sub-agent in workspace
+    const written = await readFile(path.join(await env.app.ctx.storage.dir(), 'workspace', 'sub', 'hello.txt'), 'utf8')
+    expect(written).toBe('hi from gemini')
+
+    // 3. /model command switching & reset
+    const switchCmd = await env.bot.receive('/model gemini-4-neon', { userId: 'owner1' })
+    expect(switchCmd[0]).toContain('已将当前会话切换为 Gemini/gemini-4-neon')
+    const resetCmd = await env.bot.receive('/model reset', { userId: 'owner1' })
+    expect(resetCmd[0]).toContain('已恢复当前会话默认模型')
+  })
+
+  it('runs delegate_agent(background: true) in parallel without blocking normal QQ conversation', async () => {
+    let bgResolveStart!: () => void
+    const bgStarted = new Promise<void>(resolve => { bgResolveStart = resolve })
+    let releaseBg!: () => void
+    const bgGate = new Promise<void>(resolve => { releaseBg = resolve })
+
+    const env = await setupIntegration(
+      [
+        // Main agent turn 1: starts background delegate_agent task
+        {
+          toolCalls: [{
+            id: 'bg_1',
+            name: 'delegate_agent',
+            arguments: JSON.stringify({ ai: 'OpenAI2', model: 'gpt-6-astra', task: '画一张金属鹈鹕', background: true }),
+          }],
+        },
+        // Main agent turn 1 final reply
+        { text: '已放到后台画了，期间我们照常聊。' },
+        // Main agent turn 2: user chats while background task is still running
+        { text: '后台正在画，你想聊点什么？' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        advanced: { defaultPolicy: 'allow' },
+      },
+    )
+
+    // Route OpenAI2 background calls separately from the foreground FIFO script so concurrency order is deterministic
+    const origStreamChat = env.app.ctx.ai.streamChat.bind(env.app.ctx.ai)
+    vi.spyOn(env.app.ctx.ai, 'streamChat').mockImplementation(async function* (input, options) {
+      if (options?.ai === 'OpenAI2') {
+        bgResolveStart()
+        await bgGate
+        yield { type: 'text', text: '金属鹈鹕画好了！' }
+        yield {
+          type: 'done',
+          result: { text: '金属鹈鹕画好了！', ai: 'OpenAI2', model: 'gpt-6-astra', usage: { input: 200, output: 50 }, raw: {} },
+        }
+        return
+      }
+      yield* origStreamChat(input, options)
+    })
+
+    vi.spyOn(env.app.ctx.ai, 'list').mockReturnValue([
+      { name: 'fake', models: ['fake-model'], proxy: false, tools: true },
+      { name: 'OpenAI2', models: ['gpt-6-astra'], proxy: false, tools: true },
+    ])
+
+    await env.bot.receive('后台画一张金属鹈鹕', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已放到后台画了')))
+    await bgStarted
+
+    // Foreground chat stays completely responsive while background task is still running
+    await env.bot.receive('聊点别的', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('你想聊点什么')))
+    expect(env.bot.sent.some(m => m.content.includes('金属鹈鹕画好了'))).toBe(false)
+
+    // /status reports active background task
+    const status = await env.bot.receive('/status', { userId: 'owner1' })
+    expect(status[0]).toContain('后台任务：#1 OpenAI2/gpt-6-astra')
+
+    // Release background task -> delivers final result automatically
+    releaseBg()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('金属鹈鹕画好了')))
+  })
+
+  it('sends nothing when AI returns empty output, and supports silent auto-mute when muteMeaningless.notify is false', async () => {
+    const env = await setupIntegration(
+      [
+        // Empty AI response -> must not send "（AI 没有回复内容）"
+        { text: '   ' },
+        // Stage-2 classifier flags meaningless message with notify: false -> mute silently, send nothing
+        { text: '{"mute":true,"reason":"无意义闲聊"}' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        muteMeaningless: { mute: true, duration: 600_000, notify: false },
+      },
+    )
+    const muteSpy = vi.fn(async () => {})
+    env.bot.muteGuildMember = muteSpy
+
+    await env.bot.receive('空回复测试', { userId: 'owner1' })
+    await waitFor(() => env.scripted.received.length === 1)
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(env.bot.sent).toHaveLength(0)
+
+    // Stage 1 rule mute (notify: false) -> muted silently
+    await env.bot.receive('<at id="bot1"/> ？？？', { userId: 'trollA', name: '路人A', guildId: 'g-silent' })
+    await waitFor(() => muteSpy.mock.calls.length === 1)
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(env.bot.sent).toHaveLength(0)
+
+    // Stage 2 AI mute (notify: false) -> muted silently
+    await env.bot.receive('<at id="bot1"/> 早饭吃啥', { userId: 'trollB', name: '路人B', guildId: 'g-silent' })
+    await waitFor(() => muteSpy.mock.calls.length === 2)
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(env.bot.sent).toHaveLength(0)
+    expect(muteSpy).toHaveBeenNthCalledWith(1, 'g-silent', 'trollA', 600_000)
+    expect(muteSpy).toHaveBeenNthCalledWith(2, 'g-silent', 'trollB', 600_000)
+  })
+
+  it('defaults muteMeaningless.mute to false (skips meaningless messages without muting)', async () => {
+    const env = await setupIntegration(
+      [
+        { text: '{"mute":true,"reason":"非技术闲聊"}' },
+      ],
+      {
+        ownerOnly: false,
+        nonOwnerReadonly: true,
+        allowGroups: true,
+        muteMeaningless: { duration: 600_000 },
+      },
+    )
+    const muteSpy = vi.fn(async () => {})
+    env.bot.muteGuildMember = muteSpy
+
+    // Stage 1 rule hit -> skipped & notified, NOT muted
+    await env.bot.receive('<at id="bot1"/> ？？？', { userId: 'u1', name: '路人1', guildId: 'g-skip' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已忽略')))
+    expect(muteSpy).not.toHaveBeenCalled()
+
+    // Stage 2 AI hit -> skipped & notified, NOT muted, main agent never called
+    await env.bot.receive('<at id="bot1"/> 早饭吃啥', { userId: 'u2', name: '路人2', guildId: 'g-skip' })
+    await waitFor(() => env.bot.sent.filter(m => m.content.includes('已忽略')).length === 2)
+    expect(muteSpy).not.toHaveBeenCalled()
+    expect(env.scripted.received).toHaveLength(1)
   })
 })

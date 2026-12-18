@@ -52,6 +52,13 @@ export interface AgentSession {
   readonly chat: string
   /** The plugins under development live here */
   readonly workspace: string
+  /**
+   * Whether every message the running turn answers came from a bot owner, as `ctx.commands.isOwner()` (the command
+   * settings' owners) has it; false between turns. Missing on older harness versions: treat that as not an owner
+   */
+  readonly byOwner?: boolean
+  /** The user id of the message being answered now, on the chat's platform; missing between turns */
+  readonly userId?: string
   /** Sends a message to the chat at once, e.g. progress */
   send(text: string): Promise<void>
 }

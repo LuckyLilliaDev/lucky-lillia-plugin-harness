@@ -1,8 +1,9 @@
 import type { Context, Session } from '@luckylillia-dev/plugin-sdk'
 import { pluginsOf } from '../tools/framework/plugins.js'
 
-// The framework has no public "is this an owner" call. The owners are the command settings' (design §10): read
-// where the command service keeps them, else from the builtin:commands entry's settings. test/compat checks both.
+// The owners are the command settings' (design §10). Whether someone is one: ctx.commands.isOwner() where the bot
+// has it, else the same rule over the list. The list: where the command service keeps it, else from the
+// builtin:commands entry's settings. test/compat checks both.
 const COMMANDS_ENTRY = 'builtin:commands'
 const REFRESH = 30_000
 
@@ -48,7 +49,20 @@ export class Owners {
     return this.cached
   }
 
+  /** The command service's own check (bot with commands.isOwner), so harness and owner-only commands always agree */
+  private native(): ((user: { platform: string; userId?: string }) => boolean) | undefined {
+    // Typed here: the SDK harness builds against may predate Commands.isOwner
+    const commands = this.ctx.get('commands') as { isOwner?: (user: { platform: string; userId?: string }) => boolean } | undefined
+    return typeof commands?.isOwner === 'function' ? commands.isOwner.bind(commands) : undefined
+  }
+
   async is(session: Session): Promise<boolean> {
-    return matchesOwner(await this.list(), session.platform, session.userId)
+    return this.isUser(session.platform, session.userId)
+  }
+
+  async isUser(platform: string, userId: string | undefined): Promise<boolean> {
+    const native = this.native()
+    if (native) return !!userId && native({ platform, userId })
+    return matchesOwner(await this.list(), platform, userId)
   }
 }

@@ -8,11 +8,13 @@ import type { AiProvider, ChatMessage, ChatOptions, ChatResult, StreamChunk, Too
 import { DailyBudget } from '../src/agent/budget.js'
 import { AgentSession, SessionManager, type ChatBinding } from '../src/agent/index.js'
 import { ApprovalGate } from '../src/chat/approval.js'
-import { chatKey, plainText, registerChat } from '../src/chat/index.js'
+import { chatKey, plainText, registerChat, sessionKey } from '../src/chat/index.js'
+import { findMarkdownImages, inspectImage, prepareMarkdownMedia } from '../src/chat/media.js'
 import { Outbox, PART_LENGTH, splitText } from '../src/chat/outbox.js'
 import { matchesOwner, Owners } from '../src/chat/owners.js'
 import { ToolService } from '../src/tools-service/index.js'
 import type { ApprovalRequest } from '../src/tools-service/guard.js'
+import { createSandbox } from '../src/tools/files/paths.js'
 import type { DeployPaths } from '../src/tools/framework/deploy.js'
 import type { PluginsApi, PluginStatus } from '../src/tools/framework/plugins.js'
 import type { ToolDefinition } from '../src/types.js'
@@ -234,6 +236,20 @@ describe('owners', () => {
     expect(second).toEqual(['fallback1', 'luckylillia:fallback2'])
     expect(describeSpy).toHaveBeenCalledTimes(1)
     expect(await owners.is({ platform: 'ntqq', userId: 'fallback2' } as Session)).toBe(true)
+  })
+
+  it('Owners asks ctx.commands.isOwner() when the bot has it, instead of reading the list', async () => {
+    const ctx = new Context()
+    const isOwner = vi.fn((user: { platform: string; userId?: string }) => user.platform === 'ntqq' && user.userId === 'boss')
+    // settings say otherwise: the command service's own answer wins
+    ctx.provide('commands', { isOwner, settings: { current: { owners: ['stranger'] } } })
+    const owners = new Owners(ctx)
+    expect(await owners.is({ platform: 'ntqq', userId: 'boss' } as Session)).toBe(true)
+    expect(await owners.is({ platform: 'ntqq', userId: 'stranger' } as Session)).toBe(false)
+    expect(await owners.isUser('qq', 'boss')).toBe(false)
+    expect(await owners.isUser('ntqq', undefined)).toBe(false)
+    expect(isOwner).toHaveBeenCalledWith({ platform: 'ntqq', userId: 'boss' })
+    expect(isOwner).toHaveBeenCalledTimes(3)
   })
 })
 
@@ -683,6 +699,12 @@ describe('chat/index (registerChat)', () => {
   it('plainText and chatKey extract plain text and build stable keys', () => {
     expect(plainText('<p>hello<br/>world</p>')).toBe('hello\nworld')
     expect(plainText('<image url="https://example.com/a.png"/>')).toBe('')
+    // mentions keep whom they name: nickname and QQ number / openid
+    expect(plainText('<at id="12345" name="张三"/> 你好')).toBe('@张三(12345) 你好')
+    expect(plainText('看 <at id="OPENID_ABC"/>')).toBe('看 @OPENID_ABC')
+    expect(plainText('<at name="@李四"/>')).toBe('@李四')
+    expect(plainText('<at type="all"/> 开会')).toBe('@全体成员 开会')
+    expect(plainText('<at id="7" name="7"/>')).toBe('@7')
     expect(chatKey({ platform: 'ntqq', selfId: '100', channelId: 'private:42' } as Session)).toBe('ntqq:100/private:42')
   })
 
@@ -755,20 +777,23 @@ describe('chat/index (registerChat)', () => {
     expect(downstream).toEqual(['random group chatter'])
     expect(env.scripted.received).toHaveLength(0)
 
-    // Group message mentioning @bot -> processed with sender prefix and marked isGroup
-    await env.bot.receive('<at id="bot"/> 看看日志', { userId: 'owner1', name: '林老板', guildId: 'g1' })
+    // Group message mentioning @bot -> processed with sender prefix and marked isGroup (isolated per user)
+    // The @ of the bot only addresses it; the @ of someone else reaches the model with their name and id
+    await env.bot.receive('<at id="bot"/> 看看 <at id="u3" name="小王"/> 的日志', { userId: 'owner1', name: '林老板', guildId: 'g1' })
     await env.manager.idle()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('group owner reply')))
-    expect(env.manager.of('test:bot/g1')?.isGroup).toBe(true)
+    expect(env.manager.of('test:bot/g1#u:owner1')?.isGroup).toBe(true)
     const userMsg1 = env.scripted.received[0].messages.find(m => m.role === 'user')!
-    expect(userMsg1.content).toBe('[林老板(owner1)] 看看日志')
+    expect(userMsg1.content).toBe('[林老板(owner1)] 看看 @小王(u3) 的日志')
 
-    // Another member mentioning @bot in the middle of the message also works
+    // Another member mentioning @bot in the middle of the message gets their own group session
     await env.bot.receive('麻烦 <at id="bot"/> 查一下状态', { userId: 'u2', name: '群友A', guildId: 'g1' })
     await env.manager.idle()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('group member reply')))
+    expect(env.manager.of('test:bot/g1#u:u2')?.isGroup).toBe(true)
     const userMsgs2 = env.scripted.received[1].messages.filter(m => m.role === 'user')
-    expect(userMsgs2.at(-1)!.content).toBe('[群友A(u2)] 麻烦  查一下状态')
+    expect(userMsgs2).toHaveLength(1)
+    expect(userMsgs2[0].content).toBe('[群友A(u2)] 麻烦  查一下状态')
   })
 
   it('responds to non-owner private messages when ownerOnly is false', async () => {
@@ -1039,5 +1064,471 @@ describe('chat/index (registerChat)', () => {
     release.resolve()
     await env.manager.idle()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('follow-up done')))
+  })
+
+  it('extracts quoted reply messages (inline children, images, cards, and bot.getMessage fallback)', async () => {
+    const env = await setupChatEnv([
+      { text: '已解析内嵌引用和图片' },
+      { text: '已通过 getMessage 拉取引用' },
+      { text: '已解析 event.message.quote' },
+    ])
+
+    await env.bot.receive(
+      '<quote id="m1"><author name="张三"/>原消息文本 <card title="文档" desc="API 说明" url="https://example.com/api"/><img src="data:image/png;base64,QQQQ"/></quote> 帮我解析一下这条',
+      { userId: 'owner1' },
+    )
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已解析内嵌引用和图片')))
+
+    const msg1 = env.scripted.received[0].messages.find(m => m.role === 'user')!
+    expect(Array.isArray(msg1.content)).toBe(true)
+    if (Array.isArray(msg1.content)) {
+      expect(msg1.content[0]).toEqual({
+        type: 'text',
+        text: '[引用消息 · 张三]\n原消息文本 [卡片: 文档 | API 说明 | https://example.com/api]\n\n帮我解析一下这条',
+      })
+      expect(msg1.content[1]).toEqual({ type: 'image', url: 'data:image/png;base64,QQQQ' })
+    }
+
+    ;(env.bot as any).getMessage = vi.fn(async (_channelId: string, msgId: string) => ({
+      id: msgId,
+      content: '这是通过 getMessage 拉到的原消息',
+      user: { name: '李四' },
+    }))
+    await env.bot.receive('<quote id="m2"/> 解释一下', { userId: 'owner1' })
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已通过 getMessage 拉取引用')))
+
+    const userMsgs2 = env.scripted.received[1].messages.filter(m => m.role === 'user')
+    expect(userMsgs2.at(-1)!.content).toBe('[引用消息 · 李四]\n这是通过 getMessage 拉到的原消息\n\n解释一下')
+
+    await env.bot.receive('总结一下上面', {
+      userId: 'owner1',
+      event: {
+        message: {
+          content: '总结一下上面',
+          quote: { id: 'm3', content: '来自 event.quote 的文本', user: { nick: '王五' } },
+        },
+      },
+    })
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已解析 event.message.quote')))
+
+    const userMsgs3 = env.scripted.received[2].messages.filter(m => m.role === 'user')
+    expect(userMsgs3.at(-1)!.content).toBe('[引用消息 · 王五]\n来自 event.quote 的文本\n\n总结一下上面')
+  })
+
+  it('names who sent a quoted message with their id, and says so when it was the bot itself', async () => {
+    const env = await setupChatEnv([{ text: 'ok1' }, { text: 'ok2' }, { text: 'ok3' }])
+    const lastUser = (i: number) => env.scripted.received[i].messages.filter(m => m.role === 'user').at(-1)!.content
+
+    await env.bot.receive('<quote id="m1"><author id="u42" name="张三"/>周五聚餐</quote> 同意', { userId: 'owner1' })
+    await env.manager.idle()
+    await waitFor(() => env.scripted.received.length === 1)
+    expect(lastUser(0)).toBe('[引用消息 · 张三(u42)]\n周五聚餐\n\n同意')
+
+    // the QQ official bot marks its own messages, whose id is not the platform account's
+    await env.bot.receive('<quote id="m2"><author id="APPID" name="Claude" self/>我会记住的</quote> 你记得吗', { userId: 'owner1' })
+    await env.manager.idle()
+    await waitFor(() => env.scripted.received.length === 2)
+    expect(lastUser(1)).toBe('[引用消息 · Claude(APPID) · 就是你自己发的]\n我会记住的\n\n你记得吗')
+
+    await env.bot.receive(`<quote id="m3"><author id="${env.bot.selfId}"/>上一句</quote> 再说一遍`, { userId: 'owner1' })
+    await env.manager.idle()
+    await waitFor(() => env.scripted.received.length === 3)
+    expect(lastUser(2)).toBe(`[引用消息 · ${env.bot.selfId} · 就是你自己发的]\n上一句\n\n再说一遍`)
+  })
+
+  it('attributes author-less quotes of bot-sent images/texts back to the bot itself via BotSentMemory, and marks truly unknown quotes clearly', async () => {
+    const env = await setupChatEnv([{ text: '看到了' }, { text: '收到' }])
+    const stickerBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x07,
+    ])
+    const dataUrl = `data:image/png;base64,${stickerBytes.toString('base64')}`
+
+    // Simulate the bot sending a sticker/image into the group (passes through bot/before-send)
+    await env.bot.sendMessage('g1', h.image(stickerBytes, 'image/png'))
+
+    // Another user quotes that image WITHOUT any <author> element (exact QQ official bot media quote case)
+    await env.bot.receive(`<quote id="REFIDX_media1"><img src="${dataUrl}"/></quote> 你为什么要发这个图`, {
+      userId: 'owner1',
+      channelId: 'g1',
+      isDirect: true,
+    })
+    await env.manager.idle()
+    await waitFor(() => env.scripted.received.length === 1)
+    const msg0 = env.scripted.received[0].messages.filter(m => m.role === 'user').at(-1)!.content as Array<{ type: string; text?: string }>
+    expect(msg0[0]?.text).toContain('就是你自己发的')
+    expect(msg0[0]?.text).toContain('你为什么要发这个图')
+
+    // Quoting an unknown message without <author> and not sent by the bot does NOT pretend it came from the speaker
+    await env.bot.receive('<quote id="REFIDX_unknown">别人以前发的神秘内容</quote> 评价一下', {
+      userId: 'owner1',
+      channelId: 'g1',
+      isDirect: true,
+    })
+    await env.manager.idle()
+    await waitFor(() => env.scripted.received.length === 2)
+    const msg1 = env.scripted.received[1].messages.filter(m => m.role === 'user').at(-1)!.content as string
+    expect(msg1).toContain('[引用消息 · 原发送者未知，不一定是当前发言人]')
+  })
+
+  it('runs different users in the same group concurrently without blocking and binds each reply to its own quote target', async () => {
+    const startedA = deferred()
+    const releaseA = deferred()
+    const env = await setupChatEnv([
+      {
+        text: '物理题的回答',
+        async beforeYield() {
+          startedA.resolve()
+          await releaseA.promise
+        },
+      },
+      { text: '群主是某某' },
+    ], { allowGroups: true, ownerOnly: false })
+
+    const sendSpy = vi.spyOn(env.bot, 'sendMessage')
+
+    await env.bot.receive('<at id="bot"/> 物理题怎么解', {
+      userId: 'userA',
+      name: '群友A',
+      guildId: 'g-concurrent',
+      event: { message: { id: 'msg-physics', content: '<at id="bot"/> 物理题怎么解' }, referrer: 'ref-A' },
+    })
+    await startedA.promise
+
+    // User B asks while User A is still generating -> runs in parallel and finishes BEFORE User A releases
+    await env.bot.receive('<at id="bot"/> 本群群主是谁', {
+      userId: 'userB',
+      name: '群友B',
+      guildId: 'g-concurrent',
+      event: { message: { id: 'msg-who', content: '<at id="bot"/> 本群群主是谁' }, referrer: 'ref-B' },
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('群主是某某')))
+
+    // User B was never blocked or queued behind User A
+    expect(env.bot.sent.some(m => m.content.includes('已收到'))).toBe(false)
+    expect(env.bot.sent.some(m => m.content.includes('物理题的回答'))).toBe(false)
+
+    releaseA.resolve()
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('物理题的回答')))
+
+    const calls = sendSpy.mock.calls.map(([, content, opts]) => ({
+      text: String(content),
+      quote: (opts as any)?.quote,
+      referrer: (opts as any)?.referrer,
+    }))
+    const physicsCall = calls.find(c => c.text.includes('物理题的回答'))!
+    const whoCall = calls.find(c => c.text.includes('群主是某某'))!
+
+    expect(whoCall).toMatchObject({ quote: 'msg-who', referrer: 'ref-B' })
+    expect(physicsCall).toMatchObject({ quote: 'msg-physics', referrer: 'ref-A' })
+
+    // Verify sessionKey isolates group members while keeping DM keys channel-scoped
+    expect(sessionKey({ platform: 'qq', selfId: '1', channelId: 'g1', userId: 'u1', isDirect: false } as Session)).toBe('qq:1/g1#u:u1')
+    expect(sessionKey({ platform: 'qq', selfId: '1', channelId: 'private:u1', userId: 'u1', isDirect: true } as Session)).toBe('qq:1/private:u1')
+  })
+
+  it('keeps quote targets separate when the same user queues a follow-up in a group', async () => {
+    const started1 = deferred()
+    const release1 = deferred()
+    const env = await setupChatEnv([
+      {
+        text: '第一个问题的回答',
+        async beforeYield() {
+          started1.resolve()
+          await release1.promise
+        },
+      },
+      { text: '追问的回答' },
+    ], { allowGroups: true, ownerOnly: false })
+
+    const sendSpy = vi.spyOn(env.bot, 'sendMessage')
+
+    await env.bot.receive('<at id="bot"/> 第一个问题', {
+      userId: 'userA',
+      name: '群友A',
+      guildId: 'g-same-user',
+      event: { message: { id: 'msg-1', content: '<at id="bot"/> 第一个问题' }, referrer: 'ref-1' },
+    })
+    await started1.promise
+
+    await env.bot.receive('<at id="bot"/> 顺便再问一个', {
+      userId: 'userA',
+      name: '群友A',
+      guildId: 'g-same-user',
+      event: { message: { id: 'msg-2', content: '<at id="bot"/> 顺便再问一个' }, referrer: 'ref-2' },
+    })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已收到，会在下一步一并处理')))
+
+    release1.resolve()
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('追问的回答')))
+
+    const calls = sendSpy.mock.calls.map(([, content, opts]) => ({
+      text: String(content),
+      quote: (opts as any)?.quote,
+      referrer: (opts as any)?.referrer,
+    }))
+    expect(calls.find(c => c.text.includes('已收到'))).toMatchObject({ quote: 'msg-2', referrer: 'ref-2' })
+    expect(calls.find(c => c.text.includes('第一个问题的回答'))).toMatchObject({ quote: 'msg-1', referrer: 'ref-1' })
+    expect(calls.find(c => c.text.includes('追问的回答'))).toMatchObject({ quote: 'msg-2', referrer: 'ref-2' })
+  })
+
+  it('parses member roles from group messages and includes them in sender tags and ambient context', async () => {
+    const env = await setupChatEnv([
+      { text: '收到群主指令' },
+      { text: '管理员你好' },
+      { text: '普通群友你好' },
+    ], { allowGroups: true, ownerOnly: false })
+
+    // Group owner (also bot owner)
+    await env.bot.receive('<at id="bot"/> 看看情况', {
+      userId: 'owner1',
+      name: '林老板',
+      guildId: 'g-roles',
+      event: { member: { roles: [{ id: 'owner', name: 'owner' }] } },
+    })
+    await env.manager.idle()
+    expect(env.scripted.received[0].messages.find(m => m.role === 'user')!.content)
+      .toBe('[林老板(owner1) · 机器人主人·群主] 看看情况')
+
+    // Group admin (via raw _data.author.member_role fallback)
+    await env.bot.receive('<at id="bot"/> 查下状态', {
+      userId: 'u-admin',
+      name: '管理A',
+      guildId: 'g-roles',
+      event: { _data: { author: { member_role: 'admin' } } },
+    })
+    await env.manager.idle()
+    expect(env.scripted.received[1].messages.find(m => m.role === 'user')!.content)
+      .toBe('[管理A(u-admin) · 管理员] 查下状态')
+
+    // Regular group member
+    await env.bot.receive('<at id="bot"/> 禁言别人', {
+      userId: 'u-mem',
+      name: '普通群友',
+      guildId: 'g-roles',
+      event: { member: { roles: [{ id: 'member', name: 'member' }] } },
+    })
+    await env.manager.idle()
+    expect(env.scripted.received[2].messages.find(m => m.role === 'user')!.content)
+      .toBe('[普通群友(u-mem) · 群成员] 禁言别人')
+  })
+})
+
+describe('chat/media (Markdown rich text + image replies)', () => {
+  function makePng(width: number, height: number): Buffer {
+    const buf = Buffer.alloc(32)
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0)
+    buf.writeUInt32BE(13, 8)
+    buf.write('IHDR', 12, 'ascii')
+    buf.writeUInt32BE(width, 16)
+    buf.writeUInt32BE(height, 20)
+    return buf
+  }
+
+  it('inspectImage reads PNG/GIF dimensions and findMarkdownImages skips fenced and inline code', () => {
+    expect(inspectImage(makePng(640, 480))).toEqual({ mime: 'image/png', width: 640, height: 480 })
+    const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x01, 0xf0, 0x00, 0x00, 0x00])
+    expect(inspectImage(gif)).toEqual({ mime: 'image/gif', width: 288, height: 240 })
+
+    const md = [
+      '看这张图：![截图](shots/a.png)',
+      '行内示例 `![ignore](inline.png)`',
+      '```md',
+      '![ignore-block](block.png)',
+      '```',
+      '还有远程图 ![远程](https://example.com/b.jpg)',
+    ].join('\n')
+    expect(findMarkdownImages(md).map(m => ({ alt: m.alt, target: m.target }))).toEqual([
+      { alt: '截图', target: 'shots/a.png' },
+      { alt: '远程', target: 'https://example.com/b.jpg' },
+    ])
+  })
+
+  it('uploads workspace images to QQ official media API with #Wpx #Hpx and cleans up after send', async () => {
+    const app = await createTestApp()
+    cleanups.push(() => app.dispose())
+    const dir = await makeTempDir('harness-media-qq-')
+    const workspace = path.join(dir, 'workspace')
+    const sandbox = await createSandbox(workspace)
+    await mkdir(path.join(workspace, 'shots'), { recursive: true })
+    const png = makePng(320, 200)
+    await writeFile(path.join(workspace, 'shots', 'preview.png'), png)
+
+    const deleted: string[] = []
+    const qqBot = {
+      platform: 'qq',
+      selfId: '1905402647',
+      sid: 'qq:1905402647',
+      status: 1,
+      features: ['message.markdown'],
+      internal: {
+        prepareMediaImage: vi.fn(async () => ({ upload_id: 'up-1', presigned_url: 'https://upload.qq.test/put' })),
+        completeMediaImage: vi.fn(async () => ({ image_id: 'img-1', url: 'qqbot-media://image/v1/abc123' })),
+        deleteMediaImage: vi.fn(async (id: string) => { deleted.push(id) }),
+      },
+      sendMessage: vi.fn(async () => []),
+    } as unknown as Bot
+
+    vi.spyOn(app.ctx.http, 'fetch').mockResolvedValueOnce(
+      new Response('', { status: 200 }),
+    )
+
+    const outbox = new Outbox({ bot: qqBot, channelId: 'private:u1' }, 0, undefined, { ctx: app.ctx, sandbox })
+    await outbox.send('渲染完成：\n![效果预览](shots/preview.png)\n越界图忽略：![bad](../outside.png)')
+    await outbox.drain()
+
+    expect(qqBot.sendMessage).toHaveBeenCalledTimes(1)
+    const sentElem = (qqBot.sendMessage as any).mock.calls[0][1] as h
+    expect(sentElem.type).toBe('markdown')
+    const sentMd = sentElem.children.map(c => c.attrs.content).join('')
+    expect(sentMd).toContain('![效果预览 #320px #200px](qqbot-media://image/v1/abc123)')
+    expect(sentMd).toContain('![bad](../outside.png)')
+    expect(deleted).toEqual(['img-1'])
+  })
+
+  it('converts local images to data URLs on non-QQ bots and falls back to [text, h.image] if markdown send throws', async () => {
+    const app = await createTestApp()
+    cleanups.push(() => app.dispose())
+    const dir = await makeTempDir('harness-media-plain-')
+    const workspace = path.join(dir, 'workspace')
+    const sandbox = await createSandbox(workspace)
+    const png = makePng(64, 64)
+    await writeFile(path.join(workspace, 'card.png'), png)
+
+    const calls: unknown[] = []
+    const { bot } = makeFakeBot({
+      async send(_channelId, content) {
+        calls.push(content)
+        if (!Array.isArray(content) && (content as h).type === 'markdown') {
+          throw new Error('markdown rejected')
+        }
+      },
+    })
+
+    const prepared = await prepareMarkdownMedia('结果：\n![卡片](card.png)', bot, { ctx: app.ctx, sandbox })
+    expect(prepared.markdown).toContain(`data:image/png;base64,${png.toString('base64')}`)
+
+    const outbox = new Outbox({ bot, channelId: 'private:u2' }, 0, undefined, { ctx: app.ctx, sandbox })
+    await outbox.send('结果：\n![卡片](card.png)')
+    await outbox.drain()
+
+    expect(calls).toHaveLength(2)
+    expect((calls[0] as h).type).toBe('markdown')
+    expect(Array.isArray(calls[1])).toBe(true)
+    const fallbackParts = calls[1] as h[]
+    expect(fallbackParts.some(el => el.type === 'text' && String(el.attrs.content).includes('结果'))).toBe(true)
+    expect(fallbackParts.some(el => el.type === 'img' || el.type === 'image')).toBe(true)
+  })
+
+  it('rasterizes SVG via optional puppeteer, drops SVG safely without puppeteer, rewrites @ mentions (blocking @all), and passes quote reply option', async () => {
+    const app = await createTestApp()
+    cleanups.push(() => app.dispose())
+    const svgBase64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"></svg>').toString('base64')
+    const svgDataUrl = `data:image/svg+xml;base64,${svgBase64}`
+
+    const qqCalls: Array<{ content: unknown; options: unknown }> = []
+    const qqBot = {
+      platform: 'qq',
+      selfId: '1905402647',
+      sid: 'qq:1905402647',
+      status: 1,
+      features: ['message.markdown'],
+      internal: {
+        prepareMediaImage: vi.fn(async () => ({ upload_id: 'up-svg', presigned_url: 'https://upload.qq.test/svg' })),
+        completeMediaImage: vi.fn(async () => ({ image_id: 'img-svg', url: 'qqbot-media://image/v1/svgpng' })),
+        deleteMediaImage: vi.fn(async () => {}),
+      },
+      sendMessage: vi.fn(async (_ch: string, content: unknown, options: unknown) => {
+        qqCalls.push({ content, options })
+        return []
+      }),
+    } as unknown as Bot
+
+    // 1. Without puppeteer: SVG is safely replaced with a text notice, <@!openid> becomes <qqbot-at-user>, <@all> is blocked, quote is sent
+    const outboxNoPup = new Outbox({ bot: qqBot, channelId: 'g1', messageId: 'msg-42' }, 0, undefined, { ctx: app.ctx })
+    await outboxNoPup.send('<@!81B214F44F2AA66B> 你好 <@all>\n![架构图](' + svgDataUrl + ')')
+    await outboxNoPup.drain()
+
+    expect(qqCalls).toHaveLength(1)
+    expect(qqCalls[0].options).toEqual({ quote: 'msg-42' })
+    const md1 = (qqCalls[0].content as h).children.map(c => c.attrs.content).join('')
+    expect(md1).toContain('<qqbot-at-user id="81B214F44F2AA66B" />')
+    expect(md1).not.toContain('qqbot-at-everyone')
+    expect(md1).toContain('SVG 格式暂不支持直接发送')
+
+    // 2. With puppeteer available: SVG is automatically rasterized to PNG and uploaded to QQ media API
+    const png = makePng(200, 120)
+    app.ctx.provide('puppeteer' as never, {
+      renderHtml: vi.fn(async () => ({ buffer: png, width: 200, height: 120 })),
+    })
+    vi.spyOn(app.ctx.http, 'fetch').mockResolvedValueOnce(new Response('', { status: 200 }))
+
+    const outboxWithPup = new Outbox({ bot: qqBot, channelId: 'g1', messageId: 'msg-43' }, 0, undefined, { ctx: app.ctx })
+    await outboxWithPup.send('流程图如下：\n![流程图](' + svgDataUrl + ')')
+    await outboxWithPup.drain()
+
+    expect(qqCalls).toHaveLength(2)
+    expect(qqCalls[1].options).toEqual({ quote: 'msg-43' })
+    const md2 = (qqCalls[1].content as h).children.map(c => c.attrs.content).join('')
+    expect(md2).toContain('![流程图 #200px #120px](qqbot-media://image/v1/svgpng)')
+  })
+
+  it('automatically sends standalone single images and animated GIFs as native h.image() messages', async () => {
+    const app = await createTestApp()
+    cleanups.push(() => app.dispose())
+    const root = await mkdtemp(path.join(os.tmpdir(), 'harness-native-img-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    const workspace = await realpath(root)
+    await mkdir(path.join(workspace, 'draw'), { recursive: true })
+    await writeFile(path.join(workspace, 'draw', 'solo.png'), makePng(160, 120))
+    // Minimal GIF89a header (16x16)
+    const gif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00])
+    await writeFile(path.join(workspace, 'draw', 'anim.gif'), gif)
+    const sandbox = { workspace, readable: [], readonly: [] }
+
+    const calls: Array<{ content: h.Fragment; options?: unknown }> = []
+    const qqBot = {
+      platform: 'qq',
+      selfId: '1905402647',
+      sid: 'qq:1905402647',
+      status: 1,
+      features: ['message.markdown'] as const,
+      internal: {
+        prepareMediaImage: vi.fn(),
+        completeMediaImage: vi.fn(),
+        deleteMediaImage: vi.fn(),
+      },
+      sendMessage: vi.fn(async (_ch: string, content: h.Fragment, options?: unknown) => {
+        calls.push({ content, options })
+        return []
+      }),
+    } as unknown as Bot
+
+    const outbox = new Outbox({ bot: qqBot, channelId: 'g1' }, 0, undefined, { ctx: app.ctx, sandbox })
+
+    // 1. Standalone PNG -> native h.image() directly, zero QQ Markdown media API call
+    await outbox.send('![单图](draw/solo.png)', { messageId: 'm-solo', referrer: 'ref-solo' })
+    // 2. Text + GIF -> text as Markdown + GIF as separate native h.image(image/gif) keeping animation
+    await outbox.send('做好啦：\n![动图](draw/anim.gif)', { messageId: 'm-gif', referrer: 'ref-gif' })
+    await outbox.drain()
+
+    expect((qqBot.internal as any).prepareMediaImage).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(3)
+    expect((calls[0].content as h).type).toBe('img')
+    expect((calls[0].content as h).attrs.src).toContain('data:image/png;base64,')
+    expect(calls[0].options).toEqual({ quote: 'm-solo', referrer: 'ref-solo' })
+
+    expect((calls[1].content as h).type).toBe('markdown')
+    expect(calls[1].options).toEqual({ quote: 'm-gif', referrer: 'ref-gif' })
+
+    expect((calls[2].content as h).type).toBe('img')
+    expect((calls[2].content as h).attrs.src).toContain('data:image/gif;base64,')
+    expect(calls[2].options).toEqual({ referrer: 'ref-gif' })
   })
 })

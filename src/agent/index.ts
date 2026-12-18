@@ -2,7 +2,7 @@ import { Context, Service } from '@luckylillia-dev/plugin-sdk'
 import type { ChatPart } from '../ai.js'
 import type { Agent, AgentSessionInfo } from '../types.js'
 import { runTurn, type LoopDeps, type TurnOutcome } from './loop.js'
-import { AgentSession, type ChatBinding } from './session.js'
+import { AgentSession, type ChatBinding, type ReplyRef } from './session.js'
 import { repairEvents, type SessionStore } from './store.js'
 
 export { AgentSession, type ChatBinding } from './session.js'
@@ -80,13 +80,37 @@ export class SessionManager {
    * A message for the session: starts a turn, or joins the running one before its next request (`queued`).
    * `onWait` is told when the turn waits for another session's to end.
    */
-  submit(session: AgentSession, content: string | ChatPart[], onWait?: () => void): Promise<TurnOutcome> | 'queued' {
+  submit(
+    session: AgentSession,
+    content: string | ChatPart[],
+    onWait?: () => void,
+    options: { byOwner?: boolean; reply?: ReplyRef; userId?: string; userName?: string } = {},
+  ): Promise<TurnOutcome> | 'queued' {
+    const byOwner = options.byOwner ?? true
     if (session.turn) {
-      session.queue.push(content)
+      // Never elevate privileges if a non-owner interjects into an active turn
+      if (!byOwner) session.turn.byOwner = false
+      const hasMeta = options.reply || options.userId !== undefined || options.userName !== undefined
+      session.queue.push(hasMeta
+        ? {
+            content,
+            ...options.reply ? { reply: options.reply } : {},
+            ...options.userId !== undefined ? { userId: options.userId } : {},
+            ...options.userName !== undefined ? { userName: options.userName } : {},
+          }
+        : content)
       return 'queued'
     }
     const controller = new AbortController()
-    session.turn = { controller, step: 0, tokens: 0 }
+    session.turn = {
+      controller,
+      step: 0,
+      tokens: 0,
+      byOwner,
+      ...options.userId !== undefined ? { userId: options.userId } : {},
+      ...options.userName !== undefined ? { userName: options.userName } : {},
+      ...options.reply ? { reply: options.reply } : {},
+    }
     session.log({ type: 'user', content })
     const task = (async () => {
       try {

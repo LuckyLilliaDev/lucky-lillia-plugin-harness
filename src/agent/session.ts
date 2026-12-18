@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import type { ChatMessage, ChatPart, ToolCall } from '../ai.js'
+import type { h } from '@luckylillia-dev/plugin-sdk'
+import type { ChatMessage, ChatPart, ReasoningEffort, ToolCall } from '../ai.js'
 import { admitSession, type ApprovalAnswer, type ApprovalRequest, type HarnessSession } from '../tools-service/guard.js'
 import type { AgentSessionInfo, TodoItem } from '../types.js'
 
@@ -12,7 +13,7 @@ export type TurnEndReason = 'done' | 'stopped' | 'error' | 'max-steps' | 'budget
 export type SessionEvent =
   | { type: 'session/start'; id: string; chat: string; model: string; isGroup?: boolean; time: number }
   | { type: 'user'; content: string | ChatPart[]; time: number }
-  | { type: 'assistant'; content: string; reasoning?: string; toolCalls?: ToolCall[]; usage?: { input: number; output: number }; time: number }
+  | { type: 'assistant'; content: string; reasoning?: string; thoughtSignature?: string; toolCalls?: ToolCall[]; usage?: { input: number; output: number }; time: number }
   | { type: 'tool'; toolCallId: string; name: string; content: string | ChatPart[]; isError: boolean; details?: unknown; time: number }
   | { type: 'approval'; id: string; tool: string; decision: 'allowed' | 'denied' | 'timeout' | 'cancelled'; by?: string; time: number }
   | { type: 'todo'; items: TodoItem[]; time: number }
@@ -21,10 +22,32 @@ export type SessionEvent =
 
 type Unstamped<T> = T extends unknown ? Omit<T, 'time'> : never
 
+export interface ReplyRef {
+  messageId?: string
+  referrer?: unknown
+}
+
+export interface SessionOrigin {
+  botSid: string
+  platform: string
+  selfId: string
+  channelId: string
+  guildId?: string
+}
+
+export interface QueuedMessage {
+  content: string | ChatPart[]
+  reply?: ReplyRef
+  userId?: string
+  userName?: string
+}
+
 /** What the chat the session talks in does for it */
 export interface ChatBinding {
   /** A message to the chat now (reply, progress) */
-  send(text: string): Promise<void>
+  send(text: string, reply?: ReplyRef): Promise<void>
+  /** Sends a standalone native media fragment (e.g. h.image for PNG/GIF) */
+  sendMedia?(fragment: h.Fragment, reply?: ReplyRef): Promise<void>
   /** Asks the owner; resolves with their answer, or a denial on timeout or abort */
   approve(request: ApprovalRequest, session: AgentSession): Promise<ApprovalAnswer>
 }
@@ -33,6 +56,14 @@ export interface TurnState {
   controller: AbortController
   step: number
   tokens: number
+  /** Whether every user message in this turn came from a bot owner */
+  byOwner: boolean
+  /** Sender userId of the message currently being answered */
+  userId?: string
+  /** Display name / nick of the sender */
+  userName?: string
+  /** The incoming message this turn is currently answering, so quotes never mix up across users */
+  reply?: ReplyRef
   /** The latest progress a tool reported */
   status?: string
 }
@@ -60,9 +91,10 @@ function eventToMessage(event: SessionEvent): ChatMessage | undefined {
       content: event.content,
       ...event.toolCalls?.length ? { toolCalls: event.toolCalls } : {},
       ...event.reasoning ? { reasoning: event.reasoning } : {},
+      ...event.thoughtSignature ? { thoughtSignature: event.thoughtSignature } : {},
     }
   }
-  if (event.type === 'tool') return { role: 'tool', toolCallId: event.toolCallId, content: event.content }
+  if (event.type === 'tool') return { role: 'tool', toolCallId: event.toolCallId, name: event.name, content: event.content }
   return undefined
 }
 
@@ -123,31 +155,55 @@ export function messagesOf(events: readonly SessionEvent[]): ChatMessage[] {
   return messages
 }
 
+export interface ModelOverride {
+  ai?: string
+  model?: string
+  reasoningEffort?: ReasoningEffort
+}
+
 export interface SessionInit {
   id?: string
   createdAt?: number
   isGroup?: boolean
+  /** True for child sessions spawned by delegate_agent (blocks nested sub-agent recursion) */
+  isSubagent?: boolean
   events?: SessionEvent[]
   onEvent?: (event: SessionEvent, sessionId: string) => void
+  onProgress?: (text: string) => void
 }
 
 export class AgentSession implements HarnessSession {
   readonly id: string
   readonly createdAt: number
   readonly isGroup: boolean
+  readonly isSubagent: boolean
   readonly events: SessionEvent[] = []
   readonly reads = new Map<string, number>()
   readonly todo: TodoItem[] = []
-  /** Messages waiting for the next step */
-  readonly queue: (string | ChatPart[])[] = []
+  /** Messages waiting for the next step (string or rich QueuedMessage carrying its reply ref) */
+  readonly queue: (string | ChatPart[] | QueuedMessage)[] = []
   /** Tools the owner allowed for the rest of the session (/y!) */
   readonly allowed = new Set<string>()
   readonly usage = { input: 0, output: 0 }
   /** Usage of the last answer, and how many messages the history had then: the base of the next estimate */
   lastUsage?: { tokens: number; messages: number }
+  /** Per-session dynamic model override (set by /model or model_switch) */
+  modelOverride?: ModelOverride
+  /** Latest bot / channel / guild this session received messages from */
+  origin?: SessionOrigin
+  /** Last non-@ group ambient message sequence number already attached to this session */
+  lastGroupSeq = 0
   turn?: TurnState
   closed = false
+  /** For other plugins' tools (types.ts AgentSession) */
+  get byOwner(): boolean {
+    return this.turn?.byOwner === true
+  }
+  get userId(): string | undefined {
+    return this.turn?.userId
+  }
   private readonly onEvent?: (event: SessionEvent, sessionId: string) => void
+  private readonly onProgress?: (text: string) => void
 
   constructor(
     readonly chat: string,
@@ -159,7 +215,9 @@ export class AgentSession implements HarnessSession {
     this.id = init.id ?? randomUUID()
     this.createdAt = init.createdAt ?? Date.now()
     this.isGroup = !!init.isGroup
+    this.isSubagent = !!init.isSubagent
     this.onEvent = init.onEvent
+    this.onProgress = init.onProgress
     admitSession(this)
     if (init.events?.length) {
       this.events.push(...init.events)
@@ -212,8 +270,13 @@ export class AgentSession implements HarnessSession {
     return messagesOf(this.events)
   }
 
-  send(text: string): Promise<void> {
-    return this.binding.send(text)
+  send(text: string, reply?: ReplyRef): Promise<void> {
+    return this.binding.send(text, reply ?? this.turn?.reply)
+  }
+
+  sendMedia(fragment: h.Fragment, reply?: ReplyRef): Promise<void> {
+    if (!this.binding.sendMedia) return Promise.reject(new Error('当前会话不支持原生媒体发送'))
+    return this.binding.sendMedia(fragment, reply ?? this.turn?.reply)
   }
 
   async approve(request: ApprovalRequest): Promise<ApprovalAnswer> {
@@ -223,13 +286,22 @@ export class AgentSession implements HarnessSession {
 
   progress(text: string) {
     if (this.turn) this.turn.status = text
+    this.onProgress?.(text)
+  }
+
+  displayModel(): string {
+    const ov = this.modelOverride
+    if (ov?.ai && ov?.model) return `${ov.ai}/${ov.model}`
+    if (ov?.model) return ov.model
+    if (ov?.ai) return ov.ai
+    return this.model
   }
 
   info(): AgentSessionInfo {
     return {
       id: this.id,
       chat: this.chat,
-      model: this.model,
+      model: this.displayModel(),
       createdAt: this.createdAt,
       running: !!this.turn,
       step: this.turn?.step ?? 0,

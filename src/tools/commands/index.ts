@@ -6,7 +6,7 @@ import { fail } from '../../tools-service/index.js'
 import type { ToolResult } from '../../types.js'
 
 /** Harness's own chat commands, excluded from run_command to prevent recursive self-invocation. */
-export const HARNESS_COMMANDS = new Set(['new', 'stop', 'status', 'y', 'n', 'y!', 'rollback', 'compact'])
+export const HARNESS_COMMANDS = new Set(['new', 'stop', 'status', 'y', 'n', 'y!', 'rollback', 'compact', 'note', 'model'])
 
 /** Tagged on virtual sessions so harness listeners can ignore synthetic command runs if next() is called. */
 export const VIRTUAL_SESSION = Symbol('harness.virtual-session')
@@ -20,17 +20,21 @@ export interface ParsedChatKey {
   platform: string
   selfId: string
   channelId: string
+  userId?: string
 }
 
-/** Parses `<platform>:<selfId>/<channelId>` produced by chatKey(). */
+/** Parses `<platform>:<selfId>/<channelId>` (and optional `#u:<userId>` suffix) produced by chatKey()/sessionKey(). */
 export function parseChatKey(chat: string): ParsedChatKey {
-  const slash = chat.indexOf('/')
-  const sid = slash >= 0 ? chat.slice(0, slash) : chat
-  const channelId = slash >= 0 ? chat.slice(slash + 1) : ''
+  const userSplit = chat.indexOf('#u:')
+  const base = userSplit >= 0 ? chat.slice(0, userSplit) : chat
+  const userId = userSplit >= 0 ? chat.slice(userSplit + 3) || undefined : undefined
+  const slash = base.indexOf('/')
+  const sid = slash >= 0 ? base.slice(0, slash) : base
+  const channelId = slash >= 0 ? base.slice(slash + 1) : ''
   const colon = sid.indexOf(':')
   const platform = colon >= 0 ? sid.slice(0, colon) : sid
   const selfId = colon >= 0 ? sid.slice(colon + 1) : ''
-  return { sid, platform, selfId, channelId }
+  return { sid, platform, selfId, channelId, ...userId ? { userId } : {} }
 }
 
 const normalizePlatform = (platform: string) => platform === 'luckylillia' ? 'ntqq' : platform
