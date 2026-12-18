@@ -37,9 +37,24 @@ export function formatTokens(tokens: number): string {
   return `${trim((n / 1_000_000_000).toFixed(2))}B`
 }
 
+export function formatCacheSummary(input: number, cacheRead: number, cacheWrite = 0): string {
+  if (cacheRead <= 0 && cacheWrite <= 0) return ''
+  const parts: string[] = []
+  if (cacheRead > 0) {
+    const rate = input > 0 ? ` · ${Math.min(100, (cacheRead / input) * 100).toFixed(1)}%` : ''
+    parts.push(`缓存命中 ${formatTokens(cacheRead)}${rate}`)
+  }
+  if (cacheWrite > 0) {
+    parts.push(`缓存写入 ${formatTokens(cacheWrite)}`)
+  }
+  return `，${parts.join('，')}`
+}
+
 export interface ModelUsage {
   input: number
   output: number
+  cacheRead: number
+  cacheWrite: number
   total: number
   calls: number
 }
@@ -47,6 +62,8 @@ export interface ModelUsage {
 export interface UsageDetail {
   input?: number
   output?: number
+  cacheRead?: number
+  cacheWrite?: number
   model?: string
 }
 
@@ -55,6 +72,8 @@ export interface DailyUsageSnapshot {
   total: number
   input: number
   output: number
+  cacheRead: number
+  cacheWrite: number
   calls: number
   limit: number
   models: Record<string, ModelUsage>
@@ -68,9 +87,11 @@ function sanitizeModels(raw: unknown): Record<string, ModelUsage> {
     const item = value as Record<string, unknown>
     const input = typeof item.input === 'number' && Number.isFinite(item.input) ? item.input : 0
     const output = typeof item.output === 'number' && Number.isFinite(item.output) ? item.output : 0
+    const cacheRead = typeof item.cacheRead === 'number' && Number.isFinite(item.cacheRead) ? item.cacheRead : 0
+    const cacheWrite = typeof item.cacheWrite === 'number' && Number.isFinite(item.cacheWrite) ? item.cacheWrite : 0
     const total = typeof item.total === 'number' && Number.isFinite(item.total) ? item.total : input + output
     const calls = typeof item.calls === 'number' && Number.isFinite(item.calls) ? item.calls : 0
-    out[key] = { input, output, total, calls }
+    out[key] = { input, output, cacheRead, cacheWrite, total, calls }
   }
   return out
 }
@@ -81,6 +102,8 @@ export class DailyBudget {
   private used = 0
   private inputUsed = 0
   private outputUsed = 0
+  private cacheReadUsed = 0
+  private cacheWriteUsed = 0
   private callCount = 0
   private models: Record<string, ModelUsage> = {}
   private loaded?: Promise<void>
@@ -103,6 +126,8 @@ export class DailyBudget {
           this.used = saved.used
           this.inputUsed = typeof saved.input === 'number' && Number.isFinite(saved.input) ? saved.input : 0
           this.outputUsed = typeof saved.output === 'number' && Number.isFinite(saved.output) ? saved.output : 0
+          this.cacheReadUsed = typeof saved.cacheRead === 'number' && Number.isFinite(saved.cacheRead) ? saved.cacheRead : 0
+          this.cacheWriteUsed = typeof saved.cacheWrite === 'number' && Number.isFinite(saved.cacheWrite) ? saved.cacheWrite : 0
           this.callCount = typeof saved.calls === 'number' && Number.isFinite(saved.calls) ? saved.calls : 0
           this.models = sanitizeModels(saved.models)
         }
@@ -118,6 +143,8 @@ export class DailyBudget {
       this.used = 0
       this.inputUsed = 0
       this.outputUsed = 0
+      this.cacheReadUsed = 0
+      this.cacheWriteUsed = 0
       this.callCount = 0
       this.models = {}
     }
@@ -141,6 +168,8 @@ export class DailyBudget {
       total: this.used,
       input: this.inputUsed,
       output: this.outputUsed,
+      cacheRead: this.cacheReadUsed,
+      cacheWrite: this.cacheWriteUsed,
       calls: this.callCount,
       limit: this.limit(),
       models: modelsCopy,
@@ -159,14 +188,20 @@ export class DailyBudget {
     if (detail) {
       const inp = typeof detail.input === 'number' && Number.isFinite(detail.input) ? Math.max(0, detail.input) : 0
       const out = typeof detail.output === 'number' && Number.isFinite(detail.output) ? Math.max(0, detail.output) : 0
+      const cRead = typeof detail.cacheRead === 'number' && Number.isFinite(detail.cacheRead) ? Math.max(0, detail.cacheRead) : 0
+      const cWrite = typeof detail.cacheWrite === 'number' && Number.isFinite(detail.cacheWrite) ? Math.max(0, detail.cacheWrite) : 0
       this.inputUsed += inp
       this.outputUsed += out
+      this.cacheReadUsed += cRead
+      this.cacheWriteUsed += cWrite
       this.callCount += 1
       const model = detail.model?.trim()
       if (model) {
-        const cur = this.models[model] ?? { input: 0, output: 0, total: 0, calls: 0 }
+        const cur = this.models[model] ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 }
         cur.input += inp
         cur.output += out
+        cur.cacheRead += cRead
+        cur.cacheWrite += cWrite
         cur.total += tokens
         cur.calls += 1
         this.models[model] = cur
@@ -179,6 +214,8 @@ export class DailyBudget {
       used: this.used,
       input: this.inputUsed,
       output: this.outputUsed,
+      cacheRead: this.cacheReadUsed,
+      cacheWrite: this.cacheWriteUsed,
       calls: this.callCount,
       models: this.models,
     })

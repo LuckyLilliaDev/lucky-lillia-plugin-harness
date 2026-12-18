@@ -241,6 +241,8 @@ export class BackgroundTaskManager {
         const outcome = await runTurn(child, subDeps)
         parent.usage.input += child.usage.input
         parent.usage.output += child.usage.output
+        if (child.usage.cacheRead) parent.usage.cacheRead = (parent.usage.cacheRead ?? 0) + child.usage.cacheRead
+        if (child.usage.cacheWrite) parent.usage.cacheWrite = (parent.usage.cacheWrite ?? 0) + child.usage.cacheWrite
         info.steps = outcome.steps
         info.tokens = outcome.tokens
         info.finishedAt = Date.now()

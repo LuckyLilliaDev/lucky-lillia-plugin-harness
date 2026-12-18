@@ -1,4 +1,4 @@
-import type { AiProvider, ChatMessage, ChatPart, ChatResult, ReasoningEffort } from '../ai.js'
+import { cacheTokensOf, type AiProvider, type ChatMessage, type ChatPart, type ChatResult, type ReasoningEffort } from '../ai.js'
 import { estimateTokens, type DailyBudget } from '../agent/budget.js'
 
 const SINGLE_FILLER = new Set([
@@ -157,7 +157,14 @@ export async function classifyMeaninglessMessage(
   if (deps.daily) {
     const input = result.usage?.input ?? estimateTokens(messages)
     const output = result.usage?.output ?? estimateTokens(result.text)
-    await deps.daily.add(input + output, { input, output, model: result.model || deps.settings().model })
+    const { cacheRead, cacheWrite } = cacheTokensOf(result.usage)
+    await deps.daily.add(input + output, {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      model: result.model || deps.settings().model,
+    })
   }
 
   return parseClassifierResponse(result.text) ?? { mute: false }

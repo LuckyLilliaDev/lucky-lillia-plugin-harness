@@ -1,6 +1,6 @@
 import { Context, h, Schema } from '@luckylillia-dev/plugin-sdk'
 import type { ReasoningEffort } from '../../ai.js'
-import { formatTokens, type DailyBudget } from '../../agent/budget.js'
+import { formatCacheSummary, formatTokens, type DailyBudget } from '../../agent/budget.js'
 import type { SessionManager } from '../../agent/index.js'
 import { runTurn } from '../../agent/loop.js'
 import type { OwnerNotesStore } from '../../agent/owner-notes.js'
@@ -126,7 +126,7 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
     const { daily, manager } = deps
     ctx.tool({
       name: 'harness_usage',
-      description: '查看 Harness 当前的 AI Token 用量统计，包括今日总用量、各模型消耗明细、预算限额、当前会话与全部活跃会话的用量（数值已转换为 K/M/B 人类可读单位）。',
+      description: '查看 Harness 当前的 AI Token 用量与提示词缓存统计，包括今日总用量、缓存命中/写入与命中率、各模型消耗明细、预算限额、当前会话与全部活跃会话的用量（数值已转换为 K/M/B 人类可读单位）。',
       parameters: Schema.object({}),
       readonly: true,
       policy: 'allow',
@@ -138,8 +138,9 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
         const currentModel = session instanceof AgentSession ? session.displayModel() : deps.model?.()
         if (currentModel) lines.push(`- 当前模型：${currentModel}`)
 
+        const dailyCache = formatCacheSummary(snap.input, snap.cacheRead, snap.cacheWrite)
         const detailText = snap.calls > 0
-          ? `（已记录明细：输入 ${formatTokens(snap.input)} / 输出 ${formatTokens(snap.output)}，${snap.calls} 次调用）`
+          ? `（已记录明细：输入 ${formatTokens(snap.input)} / 输出 ${formatTokens(snap.output)}${dailyCache}，${snap.calls} 次调用）`
           : ''
         lines.push(`- 今日总用量：${formatTokens(snap.total)} tokens${detailText}`)
 
@@ -154,20 +155,25 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
         if (modelEntries.length) {
           lines.push('- 今日各模型用量：')
           for (const [modelName, stats] of modelEntries) {
-            lines.push(`  - ${modelName}：${formatTokens(stats.total)}（输入 ${formatTokens(stats.input)} / 输出 ${formatTokens(stats.output)}，${stats.calls} 次）`)
+            const mCache = formatCacheSummary(stats.input, stats.cacheRead, stats.cacheWrite)
+            lines.push(`  - ${modelName}：${formatTokens(stats.total)}（输入 ${formatTokens(stats.input)} / 输出 ${formatTokens(stats.output)}${mCache}，${stats.calls} 次）`)
           }
         }
 
         if (session instanceof AgentSession) {
           const curTotal = session.usage.input + session.usage.output
-          lines.push(`- 当前会话：${formatTokens(curTotal)}（输入 ${formatTokens(session.usage.input)} / 输出 ${formatTokens(session.usage.output)}）`)
+          const curCache = formatCacheSummary(session.usage.input, session.usage.cacheRead ?? 0, session.usage.cacheWrite ?? 0)
+          lines.push(`- 当前会话：${formatTokens(curTotal)}（输入 ${formatTokens(session.usage.input)} / 输出 ${formatTokens(session.usage.output)}${curCache}）`)
         }
 
         const all = manager.all()
         const running = all.filter(item => !!item.turn).length
         const memInput = all.reduce((sum, item) => sum + item.usage.input, 0)
         const memOutput = all.reduce((sum, item) => sum + item.usage.output, 0)
-        lines.push(`- 活跃会话：共 ${all.length} 个（运行中 ${running} 个），内存累计 ${formatTokens(memInput + memOutput)}（输入 ${formatTokens(memInput)} / 输出 ${formatTokens(memOutput)}）`)
+        const memCacheRead = all.reduce((sum, item) => sum + (item.usage.cacheRead ?? 0), 0)
+        const memCacheWrite = all.reduce((sum, item) => sum + (item.usage.cacheWrite ?? 0), 0)
+        const memCache = formatCacheSummary(memInput, memCacheRead, memCacheWrite)
+        lines.push(`- 活跃会话：共 ${all.length} 个（运行中 ${running} 个），内存累计 ${formatTokens(memInput + memOutput)}（输入 ${formatTokens(memInput)} / 输出 ${formatTokens(memOutput)}${memCache}）`)
 
         return { content: lines.join('\n') }
       },
@@ -305,6 +311,8 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
           const outcome = await runTurn(child, subDeps)
           session.usage.input += child.usage.input
           session.usage.output += child.usage.output
+          if (child.usage.cacheRead) session.usage.cacheRead = (session.usage.cacheRead ?? 0) + child.usage.cacheRead
+          if (child.usage.cacheWrite) session.usage.cacheWrite = (session.usage.cacheWrite ?? 0) + child.usage.cacheWrite
           const header = `[子代理 ${resolved.label} | ${outcome.steps} 步 · ${formatTokens(outcome.tokens)} tokens · 状态: ${outcome.reason}]`
           return {
             content: `${header}\n\n${outcome.text}`,

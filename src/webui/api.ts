@@ -36,7 +36,7 @@ export interface WebuiSessionSummary {
   createdAt: number
   updatedAt: number
   eventCount: number
-  usage: { input: number; output: number }
+  usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }
   lastUser?: string
   active: boolean
   running: boolean

@@ -30,7 +30,7 @@ export interface StoredSessionSummary {
   createdAt: number
   updatedAt: number
   eventCount: number
-  usage: { input: number; output: number }
+  usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }
   lastUser?: string
 }
 
@@ -64,7 +64,7 @@ export function extractUserSnippet(content: unknown): string | undefined {
 
 export function summarizeStoredSession(stored: StoredSession): StoredSessionSummary {
   let updatedAt = stored.createdAt
-  const usage = { input: 0, output: 0 }
+  const usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number } = { input: 0, output: 0 }
   let lastUser: string | undefined
 
   for (const event of stored.events) {
@@ -72,6 +72,8 @@ export function summarizeStoredSession(stored: StoredSession): StoredSessionSumm
     if (event.type === 'assistant' && event.usage) {
       usage.input += event.usage.input
       usage.output += event.usage.output
+      if (event.usage.cacheRead) usage.cacheRead = (usage.cacheRead ?? 0) + event.usage.cacheRead
+      if (event.usage.cacheWrite) usage.cacheWrite = (usage.cacheWrite ?? 0) + event.usage.cacheWrite
     } else if (event.type === 'user') {
       const snippet = extractUserSnippet(event.content)
       if (snippet) lastUser = snippet

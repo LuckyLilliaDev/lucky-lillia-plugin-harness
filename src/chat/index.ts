@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { Context, h, type Bot, type Http, type Session } from '@luckylillia-dev/plugin-sdk'
 import type { ChatPart } from '../ai.js'
-import type { DailyBudget } from '../agent/budget.js'
+import { formatCacheSummary, type DailyBudget } from '../agent/budget.js'
 import type { ChatBinding, SessionManager } from '../agent/index.js'
 import type { OwnerNotesStore } from '../agent/owner-notes.js'
 import type { AgentSession } from '../agent/session.js'
@@ -895,7 +895,8 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     const channel = chatKey(session)
     const key = sessionKey(session)
     const current = deps.manager.of(key)
-    const spent = await deps.daily.spent()
+    const snap = await deps.daily.snapshot()
+    const spent = snap.total
     const limit = deps.dailyBudget()
     const pending = deps.approvals.pendingOf(channel)
 
@@ -920,8 +921,12 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
       lines.push(`后台任务：${runningBg.map(item => `#${item.id} ${item.model}（${item.progress}%，${item.phase}）`).join('；')}`)
     }
     if (pending.length) lines.push(`待确认：${pending.map(item => `#${item.id} ${item.tool}`).join('、')}`)
-    if (current) lines.push(`本会话用量：输入 ${current.usage.input} / 输出 ${current.usage.output} token`)
-    lines.push(`今日用量：${spent}${limit ? ` / ${limit}` : ''} token`)
+    if (current) {
+      const curCache = formatCacheSummary(current.usage.input, current.usage.cacheRead ?? 0, current.usage.cacheWrite ?? 0)
+      lines.push(`本会话用量：输入 ${current.usage.input} / 输出 ${current.usage.output} token${curCache}`)
+    }
+    const dailyCache = formatCacheSummary(snap.input, snap.cacheRead, snap.cacheWrite)
+    lines.push(`今日用量：${spent}${limit ? ` / ${limit}` : ''} token${dailyCache}`)
     if (current?.todo.length) lines.push(`任务清单：\n${formatTodo(current.todo)}`)
     return h.text(lines.join('\n'))
   })

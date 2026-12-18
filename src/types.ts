@@ -86,7 +86,7 @@ export interface AgentSessionInfo {
   step: number
   queued: number
   todo: TodoItem[]
-  usage: { input: number; output: number }
+  usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number }
 }
 
 export interface TodoItem {

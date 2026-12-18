@@ -13,7 +13,7 @@ import type {
   StreamChunk,
   ToolCall,
 } from '../src/ai.js'
-import { DailyBudget, estimateInput, estimateTokens } from '../src/agent/budget.js'
+import { DailyBudget, estimateInput, estimateTokens, formatCacheSummary } from '../src/agent/budget.js'
 import { AgentService, AgentSession, SessionManager, SessionStore, type ChatBinding } from '../src/agent/index.js'
 import { parseJsonl, repairEvents } from '../src/agent/store.js'
 import type { LoopSettings } from '../src/agent/loop.js'
@@ -1146,5 +1146,28 @@ describe('AgentSession as other plugins see it', () => {
     expect(session.byOwner).toBe(false)
     session.turn = undefined
     expect(session.byOwner).toBe(false)
+  })
+
+  it('tracks prompt cache read/write tokens across DailyBudget and formats hit rates cleanly', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'harness-cache-budget-'))
+    const file = path.join(dir, 'daily.json')
+    try {
+      const budget = new DailyBudget(file, () => 0)
+      await budget.add(1200, { input: 1000, output: 200, cacheRead: 750, cacheWrite: 100, model: 'gemini-4-hydrogen' })
+      const snap = await budget.snapshot()
+      expect(snap.cacheRead).toBe(750)
+      expect(snap.cacheWrite).toBe(100)
+      expect(snap.models['gemini-4-hydrogen']).toMatchObject({ input: 1000, output: 200, cacheRead: 750, cacheWrite: 100, calls: 1 })
+      expect(formatCacheSummary(1000, 750, 100)).toBe('，缓存命中 750 · 75.0%，缓存写入 100')
+      expect(formatCacheSummary(1000, 0, 0)).toBe('')
+
+      // Reload from disk preserves cache stats
+      const reloaded = new DailyBudget(file, () => 0)
+      const snap2 = await reloaded.snapshot()
+      expect(snap2.cacheRead).toBe(750)
+      expect(snap2.cacheWrite).toBe(100)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

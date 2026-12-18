@@ -1,4 +1,4 @@
-import type { AiProvider, ChatMessage, ChatPart, ChatResult } from '../ai.js'
+import { cacheTokensOf, type AiProvider, type ChatMessage, type ChatPart, type ChatResult } from '../ai.js'
 import { DailyBudget, estimateTokens } from './budget.js'
 import type { LoopSettings } from './loop.js'
 import type { AgentSession, SessionEvent } from './session.js'
@@ -187,9 +187,18 @@ export async function compactSession(
 
   const input = result.usage?.input ?? estimateTokens(promptMessages)
   const output = result.usage?.output ?? estimateTokens(result.text)
+  const { cacheRead, cacheWrite } = cacheTokensOf(result.usage)
   session.usage.input += input
   session.usage.output += output
-  await deps.daily.add(input + output, { input, output, model: result.model || deps.settings().model || session.model })
+  if (cacheRead > 0) session.usage.cacheRead = (session.usage.cacheRead ?? 0) + cacheRead
+  if (cacheWrite > 0) session.usage.cacheWrite = (session.usage.cacheWrite ?? 0) + cacheWrite
+  await deps.daily.add(input + output, {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    model: result.model || deps.settings().model || session.model,
+  })
 
   const summary = result.text.trim()
   if (!summary) return { compacted: false }

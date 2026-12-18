@@ -13,7 +13,7 @@ export type TurnEndReason = 'done' | 'stopped' | 'error' | 'max-steps' | 'budget
 export type SessionEvent =
   | { type: 'session/start'; id: string; chat: string; model: string; isGroup?: boolean; time: number }
   | { type: 'user'; content: string | ChatPart[]; time: number }
-  | { type: 'assistant'; content: string; reasoning?: string; thoughtSignature?: string; toolCalls?: ToolCall[]; usage?: { input: number; output: number }; time: number }
+  | { type: 'assistant'; content: string; reasoning?: string; thoughtSignature?: string; toolCalls?: ToolCall[]; usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number }; time: number }
   | { type: 'tool'; toolCallId: string; name: string; content: string | ChatPart[]; isError: boolean; details?: unknown; time: number }
   | { type: 'approval'; id: string; tool: string; decision: 'allowed' | 'denied' | 'timeout' | 'cancelled'; by?: string; time: number }
   | { type: 'todo'; items: TodoItem[]; time: number }
@@ -184,7 +184,7 @@ export class AgentSession implements HarnessSession {
   readonly queue: (string | ChatPart[] | QueuedMessage)[] = []
   /** Tools the owner allowed for the rest of the session (/y!) */
   readonly allowed = new Set<string>()
-  readonly usage = { input: 0, output: 0 }
+  readonly usage: { input: number; output: number; cacheRead?: number; cacheWrite?: number } = { input: 0, output: 0 }
   /** Usage of the last answer, and how many messages the history had then: the base of the next estimate */
   lastUsage?: { tokens: number; messages: number }
   /** Per-session dynamic model override (set by /model or model_switch) */
@@ -238,6 +238,8 @@ export class AgentSession implements HarnessSession {
         if (event.usage) {
           this.usage.input += event.usage.input
           this.usage.output += event.usage.output
+          if (event.usage.cacheRead) this.usage.cacheRead = (this.usage.cacheRead ?? 0) + event.usage.cacheRead
+          if (event.usage.cacheWrite) this.usage.cacheWrite = (this.usage.cacheWrite ?? 0) + event.usage.cacheWrite
           this.lastUsage = { tokens: event.usage.input + event.usage.output, messages: msgCount }
         }
       } else if (event.type === 'todo') {

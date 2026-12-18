@@ -1077,7 +1077,7 @@ describe('harness integration (createTestApp)', () => {
     await budget.add(1_000, { input: 800, output: 200, model: 'claude-opus-5-5' })
     const snap2 = await budget.snapshot()
     expect(snap2.total).toBe(27_924_646)
-    expect(snap2.models['claude-opus-5-5']).toEqual({ input: 800, output: 200, total: 1000, calls: 1 })
+    expect(snap2.models['claude-opus-5-5']).toEqual({ input: 800, output: 200, cacheRead: 0, cacheWrite: 0, total: 1000, calls: 1 })
   })
 
   it('persists owner long-term notes across sessions and /new, injects them into every session prompt, and strictly blocks non-owners from modifying them', async () => {

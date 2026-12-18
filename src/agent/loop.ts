@@ -1,4 +1,4 @@
-import type { AiError, AiProvider, ChatMessage, ChatResult, ReasoningEffort, ToolCall } from '../ai.js'
+import { cacheTokensOf, type AiError, type AiProvider, type ChatMessage, type ChatResult, type ReasoningEffort, type ToolCall } from '../ai.js'
 import type { ToolService } from '../tools-service/index.js'
 import type { ToolDefinition, ToolResult } from '../types.js'
 import { DailyBudget, estimateInput, estimateTokens } from './budget.js'
@@ -205,10 +205,19 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
 
     const input = result.usage?.input ?? estimate
     const output = result.usage?.output ?? estimateTokens([result.text, result.reasoning ?? '', ...(result.toolCalls ?? []).map(call => call.arguments)])
+    const { cacheRead, cacheWrite } = cacheTokensOf(result.usage)
     turn.tokens += input + output
     session.usage.input += input
     session.usage.output += output
-    await deps.daily.add(input + output, { input, output, model: result.model || settings.model || session.model })
+    if (cacheRead > 0) session.usage.cacheRead = (session.usage.cacheRead ?? 0) + cacheRead
+    if (cacheWrite > 0) session.usage.cacheWrite = (session.usage.cacheWrite ?? 0) + cacheWrite
+    await deps.daily.add(input + output, {
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      model: result.model || settings.model || session.model,
+    })
     const calls = result.toolCalls ?? []
     session.log({
       type: 'assistant',
@@ -216,7 +225,12 @@ export async function runTurn(session: AgentSession, deps: LoopDeps): Promise<Tu
       ...result.reasoning ? { reasoning: result.reasoning } : {},
       ...result.thoughtSignature ? { thoughtSignature: result.thoughtSignature } : {},
       ...calls.length ? { toolCalls: calls } : {},
-      usage: { input, output },
+      usage: {
+        input,
+        output,
+        ...cacheRead > 0 ? { cacheRead } : {},
+        ...cacheWrite > 0 ? { cacheWrite } : {},
+      },
     })
     // The answer is in the history now: the next estimate starts from its usage
     session.lastUsage = { tokens: input + output, messages: session.messages().length }
