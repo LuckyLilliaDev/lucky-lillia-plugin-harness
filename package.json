@@ -49,12 +49,12 @@
     "vitest": "^4.1.11"
   },
   "peerDependencies": {
-    "@luckylillia-dev/plugin-aiprovider": "^1.1.0",
-    "@luckylillia-dev/plugin-sdk": "^1.3.0"
+    "@luckylillia-dev/plugin-aiprovider": "^1.2.0",
+    "@luckylillia-dev/plugin-sdk": "^1.2.0"
   },
   "devDependencies": {
-    "@luckylillia-dev/plugin-aiprovider": "file:.local-deps/luckylillia-dev-plugin-aiprovider-1.1.0.tgz",
-    "@luckylillia-dev/plugin-sdk": "file:.local-deps/luckylillia-dev-plugin-sdk-1.3.0.tgz",
+    "@luckylillia-dev/plugin-aiprovider": "^1.2.0",
+    "@luckylillia-dev/plugin-sdk": "^1.2.0",
     "cordis": "4.0.0-rc.11"
   },
   "llbot": {
@@ -66,7 +66,7 @@
     },
     "icon": "assets/icon.png",
     "dependencies": {
-      "@luckylillia-dev/plugin-aiprovider": "^1.1.0"
+      "@luckylillia-dev/plugin-aiprovider": "^1.2.0"
     },
     "service": {
       "implements": [

@@ -3,6 +3,30 @@
 // code by test/compat (HARNESS_COMPAT=1).
 import type { Context } from '@luckylillia-dev/plugin-sdk'
 
+export interface LogRecord {
+  timestamp: number
+  type: string
+  source: string
+  plugin?: { id: string; name: string; title: string }
+  content: string
+  dateTimeStr: string
+}
+
+export interface LogQuery {
+  plugin?: string
+  types?: string[]
+  since?: number
+  limit?: number
+}
+
+export interface HostLogs {
+  recent(query?: LogQuery): LogRecord[]
+}
+
+export function logsOf(ctx: Context): HostLogs | undefined {
+  return ctx.get('logs' as never) as HostLogs | undefined
+}
+
 export type PluginState = 'missing' | 'incompatible' | 'pending' | 'loading' | 'active' | 'failed' | 'disposed'
 
 export interface PluginStatus {

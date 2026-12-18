@@ -64,6 +64,7 @@ jobs:
       - name: Build and pack
         run: |
           npm run build
+          node scripts/vendor-sdk.mjs
           mkdir -p "$RUNNER_TEMP/npm-package"
           npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/npm-package" > "$RUNNER_TEMP/npm-pack.json"
           node --input-type=module <<'NODE'
