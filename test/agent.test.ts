@@ -1107,13 +1107,15 @@ describe('SessionStore (JSONL persistence & recovery)', () => {
     expect(memStore.loadLatest('qq:1/private:z')).toBeUndefined()
   })
 
-  it('appends persona instructions to systemPrompt only when non-empty', () => {
+  it('includes built-in persona in default systemPrompt and replaces it cleanly when legacy persona is passed', () => {
     const plain = systemPrompt({ workspace: '/tmp/ws', readonlyDirs: [] })
-    expect(plain).not.toContain('人设与风格要求')
+    expect(plain).toContain('人设与风格要求')
+    expect(plain).toContain('你要当做一个很懂梗接梗的人')
 
     const withPersona = systemPrompt({ workspace: '/tmp/ws', readonlyDirs: [], persona: '  你是可爱的莉莉娅，说话活泼简洁。  ' })
     expect(withPersona).toContain('人设与风格要求')
     expect(withPersona).toContain('你是可爱的莉莉娅，说话活泼简洁。')
+    expect(withPersona).not.toContain('你要当做一个很懂梗接梗的人')
   })
 
   it('allows overriding the entire system prompt via template with placeholders', () => {
