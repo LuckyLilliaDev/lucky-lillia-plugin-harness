@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DailyBudget, estimateTokens } from '../src/agent/budget.js'
 import { runTurn } from '../src/agent/loop.js'
 import { AgentSession, type SessionEvent } from '../src/agent/session.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 import { createHarnessApiHandler } from '../src/webui/api.js'
 
 interface CapturedCall {
@@ -143,8 +143,9 @@ describe('Harness x Gemini native API end-to-end', () => {
     })
     await vi.waitFor(() => expect(app.ctx.get('ai')).toBeTruthy())
 
-    const tools = new ToolService(app.ctx, { current: { policies: {}, outputLimit: 10_000 } })
-    tools.register({
+    const registry = new ToolRegistry(app.ctx)
+    const tools = new ToolExecutor(app.ctx, () => registry, { current: { policies: {}, outputLimit: 10_000 } })
+    registry.register({
       name: 'zero_arg_list',
       description: '列出插件（无参数）',
       readonly: true,
@@ -153,7 +154,7 @@ describe('Harness x Gemini native API end-to-end', () => {
         return { content: '["aiprovider","harness"]' }
       },
     })
-    tools.register({
+    registry.register({
       name: 'echo_param',
       description: '回显参数',
       readonly: true,

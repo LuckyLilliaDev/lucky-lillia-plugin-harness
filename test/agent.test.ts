@@ -18,7 +18,7 @@ import { AgentService, AgentSession, SessionManager, SessionStore, type ChatBind
 import { parseJsonl, repairEvents } from '../src/agent/store.js'
 import type { LoopSettings } from '../src/agent/loop.js'
 import { systemPrompt } from '../src/agent/prompt.js'
-import { ToolService, type ToolSettings } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry, type ToolSettings } from '../src/tools-service/index.js'
 
 interface Deferred<T = void> {
   promise: Promise<T>
@@ -128,7 +128,7 @@ function createFakeAi(script: ScriptEntry[]) {
 interface HarnessEnv {
   dir: string
   ctx: Context
-  tools: ToolService
+  tools: ToolExecutor
   settings: LoopSettings
   daily: DailyBudget
   sent: string[]
@@ -161,8 +161,8 @@ async function createEnv(opts?: {
       outputLimit: 100_000,
     },
   }
-  await ctx.plugin(ToolService, toolSettings)
-  const tools = ctx.get('tools') as ToolService
+  await ctx.plugin(ToolRegistry)
+  const tools = new ToolExecutor(ctx, () => ctx.get('tools'), toolSettings)
   const settings: LoopSettings = {
     ai: 'fake',
     model: 'fake-model',
@@ -209,7 +209,7 @@ async function createEnv(opts?: {
       m.dispose()
       await m.idle()
     }
-    await ctx.registry.delete(ToolService)
+    await ctx.registry.delete(ToolRegistry)
     await rm(dir, { recursive: true, force: true })
   }
   cleanups.push(cleanup)

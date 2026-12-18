@@ -1,5 +1,5 @@
 import { cacheTokensOf, type AiError, type AiProvider, type ChatMessage, type ChatResult, type ReasoningEffort, type ToolCall } from '../ai.js'
-import type { ToolService } from '../tools-service/index.js'
+import type { ToolExecutor } from '../tools-service/index.js'
 import type { ToolDefinition, ToolResult } from '../types.js'
 import { DailyBudget, estimateInput, estimateTokens } from './budget.js'
 import { compactSession } from './compact.js'
@@ -20,7 +20,8 @@ export interface LoopSettings {
 
 export interface LoopDeps {
   ai: () => AiProvider
-  tools: ToolService
+  /** Runs calls over ctx.tools, whichever registry that is */
+  tools: ToolExecutor
   system: (session: AgentSession) => string
   settings: () => LoopSettings
   daily: DailyBudget
@@ -91,7 +92,7 @@ function effectiveSettings(session: AgentSession, base: LoopSettings): LoopSetti
 }
 
 /** The answer of one request, through streamChat: abortable, with the provider's per-piece timeout */
-async function request(ai: AiProvider, messages: ChatMessage[], tools: ReturnType<ToolService['specs']>, settings: LoopSettings, signal: AbortSignal): Promise<ChatResult> {
+async function request(ai: AiProvider, messages: ChatMessage[], tools: ReturnType<ToolExecutor['specs']>, settings: LoopSettings, signal: AbortSignal): Promise<ChatResult> {
   let result: ChatResult | undefined
   for await (const chunk of ai.streamChat(messages, {
     ai: settings.ai || undefined,
@@ -109,7 +110,7 @@ async function request(ai: AiProvider, messages: ChatMessage[], tools: ReturnTyp
 }
 
 /** Calls of one answer in the order to run them: consecutive read-only calls that need no approval together */
-function batches(tools: ToolService, calls: ToolCall[]): ToolCall[][] {
+function batches(tools: ToolExecutor, calls: ToolCall[]): ToolCall[][] {
   const parallel = (call: ToolCall) => {
     const def = tools.get(call.name)
     return !!def?.readonly && tools.policyOf(def) === 'allow'

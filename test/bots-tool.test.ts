@@ -6,7 +6,7 @@ import { createTestApp, type TestApp, type TestBot } from '@luckylillia-dev/plug
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentSession, type ChatBinding } from '../src/agent/session.js'
 import { detectMeaninglessMessage, parseClassifierResponse } from '../src/chat/meaningless.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 import { formatDuration, registerBotTools, type AutoMuteSetting } from '../src/tools/bots/index.js'
 import type { Sandbox } from '../src/tools/files/paths.js'
 
@@ -30,14 +30,14 @@ async function setupBotToolsEnv(options: {
   app.commands.owners = options.owners ?? ['qq:owner1']
 
   const bot: TestBot = app.bot({ platform: 'qq', selfId: 'bot1' })
-  await app.ctx.plugin(ToolService, {
+  await app.ctx.plugin(ToolRegistry)
+  const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), {
     current: {
       defaultPolicy: options.defaultPolicy ?? 'allow',
       policies: {},
       outputLimit: 50_000,
     },
   })
-  const tools = app.ctx.get('tools') as ToolService
   registerBotTools(app.ctx, { autoMute: options.autoMute, sandbox: options.sandbox })
 
   const approvals: string[] = []

@@ -1,11 +1,12 @@
-import { Context, Service } from '@luckylillia-dev/plugin-sdk'
+import type { Context } from '@luckylillia-dev/plugin-sdk'
 import type { ToolCall, ToolSpec } from '../ai.js'
 import type { AgentSession, ToolBeforeEvent, ToolContext, ToolDefinition, ToolPolicy, ToolResult, Tools } from '../types.js'
 import { assertHarnessSession } from './guard.js'
-import { toJsonSchema } from './schema.js'
+import { ToolRegistry } from './registry.js'
 import { truncateResult } from './truncate.js'
 
-export const TOOL_NAME = /^[a-zA-Z0-9_-]{1,64}$/
+export { TOOL_NAME, ToolRegistry } from './registry.js'
+
 const DEFAULT_TIMEOUT = 60_000
 
 export type DefaultToolPolicy = 'default' | ToolPolicy
@@ -19,59 +20,59 @@ export interface ToolSettings {
   outputLimit: number
 }
 
-interface Entry {
-  def: ToolDefinition
-  spec: ToolSpec
-}
-
 export const fail = (content: string, details?: unknown): ToolResult => ({ content, isError: true, ...details === undefined ? {} : { details } })
 
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
+/** The entry of the core's tools registry on newer Bots */
+export const CORE_TOOLS_ENTRY = 'builtin:tools'
+
 /**
- * `ctx.tools` and `ctx.tool()`. Called through ctx, `this.ctx` is the caller's context, which a tool belongs to;
- * events go out from `home`. Those calls run on a shadow of the instance: fields are changed in place.
+ * Whether the Bot has a tools registry of its own. Newer cores list their builtin:tools entry in ctx.plugins from the
+ * host's scan on, before any entry starts, while its `tools` service only comes up a moment later (after a
+ * macrotask): looking for the service alone could miss it. A `tools` service there already (in any state) counts too.
  */
-export class ToolService extends Service implements Tools {
-  private readonly entries = new Map<string, Entry>()
-  private readonly home: Context
+export function coreHasTools(ctx: Context): boolean {
+  if (ctx.get('tools', false)) return true
+  const plugins = ctx.get('plugins') as { list(): { name: string }[] } | undefined
+  return !!plugins?.list().some(entry => entry.name === CORE_TOOLS_ENTRY)
+}
 
-  constructor(ctx: Context, private readonly settings: { current: ToolSettings }) {
-    super(ctx, 'tools')
-    this.home = ctx
-    ctx.mixin('tools', ['tool'])
+/**
+ * Which registry `ctx.tools` is for harness: the Bot's own when it has one (coreHasTools), else harness's, provided
+ * under the same name, for older cores. Decided once, as harness starts. With a core registry harness provides none,
+ * not even while the core's is still starting, so the two never clash; it uses the core's whenever that is up.
+ */
+export function setupTools(ctx: Context, settings: { current: ToolSettings }): { executor: ToolExecutor; provided: boolean } {
+  if (coreHasTools(ctx)) {
+    return { executor: new ToolExecutor(ctx, () => ctx.get('tools'), settings), provided: false }
   }
+  const own = new ToolRegistry(ctx)
+  return { executor: new ToolExecutor(ctx, () => own, settings), provided: true }
+}
 
-  tool<A>(def: ToolDefinition<A>): () => void {
-    return this.register(def)
-  }
-
-  register<A>(def: ToolDefinition<A>): () => void {
-    const spec = specOf(def)
-    if (this.entries.has(def.name)) throw new Error(`a tool named ${def.name} is registered already`)
-    const entry: Entry = { def, spec }
-    const dispose = this.ctx.effect(() => {
-      if (this.entries.has(def.name)) throw new Error(`a tool named ${def.name} is registered already`)
-      this.entries.set(def.name, entry)
-      return () => {
-        if (this.entries.get(def.name) === entry) this.entries.delete(def.name)
-      }
-    }, `ctx.tool(${JSON.stringify(def.name)})`)
-    return () => void dispose()
-  }
+/**
+ * Runs the model's calls for harness sessions over whichever registry `ctx.tools` is: arguments, the
+ * harness/tool-before and harness/tool-after hooks (sent from `home`), policies and the owner's approval, timeouts and
+ * the output limit. The registry only keeps tools; none of this is in it.
+ */
+export class ToolExecutor {
+  constructor(
+    private readonly home: Context,
+    private readonly registry: () => Tools | undefined,
+    private readonly settings: { current: ToolSettings },
+  ) {}
 
   list(filter?: (tool: ToolDefinition) => boolean): ToolDefinition[] {
-    const all = this.sorted().map(entry => entry.def)
-    return filter ? all.filter(filter) : all
+    return this.registry()?.list(filter) ?? []
   }
 
   specs(filter?: (tool: ToolDefinition) => boolean): ToolSpec[] {
-    const all = this.sorted()
-    return (filter ? all.filter(entry => filter(entry.def)) : all).map(entry => entry.spec)
+    return this.registry()?.specs(filter) ?? []
   }
 
   get(name: string): ToolDefinition | undefined {
-    return this.entries.get(name)?.def
+    return this.registry()?.get(name)
   }
 
   policyOf(def: ToolDefinition): ToolPolicy {
@@ -84,9 +85,8 @@ export class ToolService extends Service implements Tools {
 
   async execute(session: AgentSession, call: ToolCall, signal: AbortSignal): Promise<ToolResult> {
     assertHarnessSession(session)
-    const entry = this.entries.get(call.name)
-    if (!entry) return fail(`没有叫 ${call.name} 的工具。能用的工具：${[...this.entries.keys()].join('、')}`)
-    const { def } = entry
+    const def = this.get(call.name)
+    if (!def) return fail(`没有叫 ${call.name} 的工具。能用的工具：${this.list().map(tool => tool.name).join('、')}`)
     let args: unknown
     try {
       args = call.arguments.trim() ? JSON.parse(call.arguments) : {}
@@ -136,10 +136,6 @@ export class ToolService extends Service implements Tools {
     return truncateResult(after ?? result, this.settings.current.outputLimit)
   }
 
-  private sorted(): Entry[] {
-    return [...this.entries.values()].sort((a, b) => a.def.name < b.def.name ? -1 : a.def.name > b.def.name ? 1 : 0)
-  }
-
   /** With its own signal: aborted by the turn's, or when it runs out of time */
   private async run(def: ToolDefinition, args: unknown, context: ToolContext): Promise<ToolResult> {
     const outer = context.signal
@@ -171,22 +167,6 @@ export class ToolService extends Service implements Tools {
       outer.removeEventListener('abort', onAbort)
     }
   }
-}
-
-function specOf(def: ToolDefinition): ToolSpec {
-  if (!def || typeof def !== 'object') throw new TypeError('a tool is an object')
-  if (typeof def.name !== 'string' || !TOOL_NAME.test(def.name)) {
-    throw new TypeError(`tool name ${JSON.stringify(def.name)} must match ${TOOL_NAME}`)
-  }
-  if (typeof def.description !== 'string' || !def.description.trim()) throw new TypeError(`tool ${def.name} needs a description`)
-  if (typeof def.execute !== 'function') throw new TypeError(`tool ${def.name} needs execute()`)
-  if (typeof def.parameters !== 'function' || def.parameters.type !== 'object') {
-    throw new TypeError(`the parameters of tool ${def.name} must be a Schema.object()`)
-  }
-  const parameters = toJsonSchema(def.parameters, def.name)
-  delete parameters.default
-  delete parameters.description
-  return { name: def.name, description: def.description.trim(), parameters }
 }
 
 function defaultPreview(def: ToolDefinition, args: unknown): string {

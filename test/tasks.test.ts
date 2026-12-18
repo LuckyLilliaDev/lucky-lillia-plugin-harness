@@ -5,7 +5,7 @@ import type { AiProvider, ChatMessage, ChatOptions, ChatResult, StreamChunk, Too
 import { DailyBudget } from '../src/agent/budget.js'
 import { AgentSession, type ChatBinding, type ReplyRef } from '../src/agent/session.js'
 import { BackgroundTaskManager, formatMilestoneText, MAX_PROGRESS_CHARS } from '../src/agent/tasks.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 
 const cleanups: (() => Promise<void>)[] = []
 
@@ -72,8 +72,8 @@ describe('BackgroundTaskManager (parallel background tasks + 25% <=30-char miles
   it('emits 25%/50%/75% milestones (each <=20 chars) and delivers final result quoting original message', async () => {
     const app: TestApp = await createTestApp()
     cleanups.push(() => app.dispose())
-    await app.ctx.plugin(ToolService, { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
-    const tools = app.ctx.get('tools') as ToolService
+    await app.ctx.plugin(ToolRegistry)
+    const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
 
     app.ctx.tool({
       name: 'step_work',
@@ -143,8 +143,8 @@ describe('BackgroundTaskManager (parallel background tasks + 25% <=30-char miles
   it('emits time-based 25%/50%/75% milestones during a slow single-step reasoning call and supports cancellation', async () => {
     const app: TestApp = await createTestApp()
     cleanups.push(() => app.dispose())
-    await app.ctx.plugin(ToolService, { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
-    const tools = app.ctx.get('tools') as ToolService
+    await app.ctx.plugin(ToolRegistry)
+    const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
 
     const sent: string[] = []
     const binding: ChatBinding = {

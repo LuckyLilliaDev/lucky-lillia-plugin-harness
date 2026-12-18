@@ -2,18 +2,20 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Schema, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
+import { Schema, type Context, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
 import { createTestApp, type TestApp, type TestBot } from '@luckylillia-dev/plugin-sdk/testing'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { AiProvider, ChatMessage, ChatOptions, ChatResult, StreamChunk, ToolCall } from '../src/ai.js'
 import { DailyBudget, formatTokens } from '../src/agent/budget.js'
 import * as harness from '../src/index.js'
+import { CORE_TOOLS_ENTRY, ToolRegistry } from '../src/tools-service/index.js'
 import type {
   DependencyReport,
   PluginDescription,
   PluginsApi,
   PluginStatus,
 } from '../src/tools/framework/plugins.js'
+import { FakeCoreTools } from './fake-core-tools.js'
 
 interface Deferred<T = void> {
   promise: Promise<T>
@@ -249,6 +251,23 @@ function createMockPlugins(pluginRoot: string, logRecords: LogRecord[]) {
 
 const cleanups: (() => Promise<void>)[] = []
 
+/** Whose `tools` registry the harness under test gets: its own (an older Bot core) or the core's */
+type RegistryMode = 'harness' | 'core'
+let registryMode: RegistryMode = 'harness'
+
+/** How a newer core lists its registry in ctx.plugins, from before any entry starts */
+const coreToolsEntry = (): PluginStatus => ({
+  id: CORE_TOOLS_ENTRY,
+  name: CORE_TOOLS_ENTRY,
+  manifest: {},
+  disabled: false,
+  state: 'active',
+  missingDeps: [],
+  reloadCount: 0,
+  builtin: true,
+  core: true,
+})
+
 afterEach(async () => {
   while (cleanups.length) {
     const fn = cleanups.pop()!
@@ -282,9 +301,16 @@ async function setupIntegration(
   app.ctx.provide('ai', scripted.ai)
   app.ctx.provide('plugins', plugins.api)
   app.ctx.provide('logs', logs)
+  if (registryMode === 'core') plugins.entries.set(CORE_TOOLS_ENTRY, coreToolsEntry())
 
   await app.ctx.plugin(harness, config ? { ...harness.Config(), ...config } : undefined)
-  await waitFor(() => app.ctx.tools.list().some(tool => tool.name === 'logs_read'), 5_000)
+  // On a newer core the registry's service may come up only after harness started: the harder case
+  if (registryMode === 'core') {
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await app.ctx.plugin(FakeCoreTools)
+  }
+  await waitFor(() => !!app.ctx.get('tools')?.list().some(tool => tool.name === 'logs_read'), 5_000)
+  expect(app.ctx.get('tools') instanceof (registryMode === 'core' ? FakeCoreTools : ToolRegistry)).toBe(true)
 
   const bot = app.bot({ platform: 'ntqq', selfId: 'bot1' })
 
@@ -305,7 +331,11 @@ function toolResultOf(messages: ChatMessage[], toolCallId: string): string {
   return typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
 }
 
-describe('harness integration (createTestApp)', () => {
+describe.each(['harness', 'core'] as const)('harness integration (createTestApp, ctx.tools from %s)', (mode) => {
+  beforeAll(() => {
+    registryMode = mode
+  })
+
   it('runs end-to-end plugin_create -> read -> edit -> plugin_build -> plugin_test -> plugin_deploy approval -> logs_read/plugin_details', async () => {
     const env = await setupIntegration(
       [
@@ -1372,4 +1402,182 @@ describe('harness integration (createTestApp)', () => {
     expect(muteSpy).not.toHaveBeenCalled()
     expect(env.scripted.received).toHaveLength(1)
   })
+})
+
+describe('ctx.tools: the Bot core\'s registry when it has one, harness\'s own otherwise', () => {
+  type Fetch = { fetch(request: Request): Response | Promise<Response> }
+  const usage = { input: 50, output: 10 }
+
+  // Another plugin's tools, registered the way the plugins with an optional ctx.tools do it
+  const otherTools = (ctx: Context) => {
+    ctx.inject(['tools'], (scope) => {
+      scope.tool({
+        name: 'ext_lookup',
+        description: 'Looks a word up',
+        parameters: Schema.object({ word: Schema.string().required() }),
+        policy: 'ask',
+        async execute(args: { word: string }) {
+          return { content: `lookup:${args.word}` }
+        },
+      })
+      scope.tool({
+        name: 'ext_danger',
+        description: 'Does something risky',
+        parameters: Schema.object({}),
+        async execute() {
+          return { content: 'done something risky' }
+        },
+      })
+    })
+  }
+
+  /** `core`: a newer Bot, whose builtin:tools entry is listed from the start; its service is plugged by each test */
+  async function boot(core: boolean, steps: ScriptStep[] = []) {
+    const app = await createTestApp()
+    app.commands.owners = ['owner1']
+    const pluginRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'harness-registry-')))
+    const logRecords: LogRecord[] = []
+    const scripted = createScriptedAi(steps)
+    const plugins = createMockPlugins(pluginRoot, logRecords)
+    if (core) plugins.entries.set(CORE_TOOLS_ENTRY, coreToolsEntry())
+    app.ctx.provide('ai', scripted.ai)
+    app.ctx.provide('plugins', plugins.api)
+    app.ctx.provide('logs', createMockLogs(logRecords))
+    const routes = new Map<string, Fetch>()
+    app.ctx.provide('webuiServer', {
+      route(prefix: string, handler: Fetch) {
+        routes.set(prefix, handler)
+        return () => routes.delete(prefix)
+      },
+    })
+    await app.ctx.plugin({ name: 'other-plugin', apply: otherTools })
+    cleanups.push(async () => {
+      await app.dispose().catch(() => {})
+      await rm(pluginRoot, { recursive: true, force: true })
+    })
+    const registry = () => app.ctx.get('tools')
+    const provided = () => app.ctx.get('tools', false) !== undefined
+    const names = () => (registry()?.list() ?? []).map(tool => tool.name)
+    const webuiTools = async () => {
+      const res = await routes.get('/api/harness')!.fetch(new Request('http://bot/api/harness/tools'))
+      const body = await res.json() as { data: { tools: { name: string }[] } }
+      return body.data.tools.map(tool => tool.name)
+    }
+    return { app, scripted, registry, provided, names, webuiTools }
+  }
+
+  it('uses the core registry: harness provides none, its tools and other plugins\' are in the core\'s, the WebUI lists them, and calls run with policies, approval and hooks', async () => {
+    const env = await boot(true, [
+      {
+        toolCalls: [
+          { id: 'c_danger', name: 'ext_danger', arguments: '{}' },
+          { id: 'c_lookup', name: 'ext_lookup', arguments: JSON.stringify({ word: 'cordis' }) },
+        ],
+        usage,
+      },
+      { text: '查到了', usage },
+    ])
+    await env.app.ctx.plugin(FakeCoreTools)
+    await env.app.ctx.plugin(harness, { ...harness.Config(), advanced: { policies: { ext_danger: 'deny' } } } as harness.Config)
+    await waitFor(() => env.names().includes('logs_read'), 5_000)
+    // Still the core's, with harness's own tools in it beside the other plugin's
+    expect(env.registry() instanceof FakeCoreTools).toBe(true)
+    expect(env.registry() instanceof ToolRegistry).toBe(false)
+    for (const name of ['read', 'write', 'edit', 'exec', 'web_fetch', 'plugin_list', 'plugin_deploy', 'logs_read', 'todo', 'delegate_agent', 'bot_send', 'run_command', 'ext_lookup', 'ext_danger']) {
+      expect(env.names()).toContain(name)
+    }
+    expect(await env.webuiTools()).toEqual(env.names())
+
+    const seen: string[] = []
+    env.app.ctx.on('harness/tool-before', (event, next) => {
+      seen.push(event.tool.name)
+      if (event.tool.name === 'ext_lookup') event.args = { word: `${event.args.word}!` }
+      return next()
+    })
+    env.app.ctx.on('harness/tool-after', async (event, next) => {
+      const result = await next()
+      return event.tool.name === 'ext_lookup' ? { ...result, content: `${result.content} (checked)` } : result
+    })
+
+    const bot = env.app.bot({ platform: 'ntqq', selfId: 'bot1' })
+    await bot.receive('查一下 cordis', { userId: 'owner1' })
+    await waitFor(() => bot.sent.some(m => m.content.includes('需要确认 #') && m.content.includes('ext_lookup')))
+    const approval = bot.sent.find(m => m.content.includes('需要确认 #') && m.content.includes('ext_lookup'))!
+    expect(approval.content).toContain('cordis!')
+    const id = /需要确认 #(\d+)/.exec(approval.content)![1]
+    await bot.receive(`/y ${id}`, { userId: 'owner1' })
+    await waitFor(() => bot.sent.some(m => m.content.includes('查到了')))
+
+    const history = env.scripted.received[1].messages
+    expect(toolResultOf(history, 'c_danger')).toContain('已被禁用')
+    expect(toolResultOf(history, 'c_lookup')).toBe('lookup:cordis! (checked)')
+    expect(seen).toEqual(['ext_danger', 'ext_lookup'])
+    // The model was offered the core's tools
+    const offered = (env.scripted.received[0].options?.tools ?? []).map(tool => tool.name)
+    expect(offered).toContain('ext_lookup')
+    expect(offered).toContain('read')
+  }, 30_000)
+
+  it('never provides its own on a core with builtin:tools whose service comes up after harness, and fills the core\'s once it does', async () => {
+    const env = await boot(true)
+    await env.app.ctx.plugin(harness)
+    await waitFor(() => env.app.ctx.agent !== undefined, 5_000)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(env.provided()).toBe(false)
+
+    await env.app.ctx.plugin(FakeCoreTools)
+    await waitFor(() => env.names().includes('logs_read') && env.names().includes('ext_lookup'), 5_000)
+    expect(env.registry() instanceof FakeCoreTools).toBe(true)
+    expect(await env.webuiTools()).toEqual(env.names())
+  }, 30_000)
+
+  it('takes harness\'s tools out of the core registry when harness goes, and puts them back when it reloads or the registry restarts', async () => {
+    const env = await boot(true)
+    const core = await env.app.ctx.plugin(FakeCoreTools)
+    const first = await env.app.ctx.plugin(harness)
+    await waitFor(() => env.names().includes('logs_read'), 5_000)
+    const all = env.names()
+    expect(all.length).toBeGreaterThan(30)
+
+    await first.dispose()
+    expect(env.registry() instanceof FakeCoreTools).toBe(true)
+    expect(env.names()).toEqual(['ext_danger', 'ext_lookup'])
+
+    await env.app.ctx.plugin(harness)
+    await waitFor(() => env.names().length === all.length, 5_000)
+    expect(env.names()).toEqual(all)
+
+    // A core registry that restarts gets harness's tools again, without harness restarting
+    await core.dispose()
+    expect(env.provided()).toBe(false)
+    await env.app.ctx.plugin(FakeCoreTools)
+    await waitFor(() => env.names().length === all.length, 5_000)
+    expect(env.names()).toEqual(all)
+    expect(env.registry() instanceof FakeCoreTools).toBe(true)
+  }, 30_000)
+
+  it('provides harness\'s own registry on a core without one, takes it away whole with harness, and provides it again on reload', async () => {
+    const env = await boot(false)
+    expect(env.provided()).toBe(false)
+
+    const first = await env.app.ctx.plugin(harness)
+    await waitFor(() => env.names().includes('logs_read') && env.names().includes('ext_lookup'), 5_000)
+    expect(env.registry() instanceof ToolRegistry).toBe(true)
+    const all = env.names()
+    expect(await env.webuiTools()).toEqual(all)
+
+    await first.dispose()
+    expect(env.provided()).toBe(false)
+
+    // Nothing of it is left: a registry, ctx.tool() included, can come up in its place
+    const core = await env.app.ctx.plugin(FakeCoreTools)
+    await waitFor(() => env.names().includes('ext_lookup'), 5_000)
+    expect(env.names()).toEqual(['ext_danger', 'ext_lookup'])
+    await core.dispose()
+
+    await env.app.ctx.plugin(harness)
+    await waitFor(() => env.names().length === all.length, 5_000)
+    expect(env.registry() instanceof ToolRegistry).toBe(true)
+    expect(env.names()).toEqual(all)
+  }, 30_000)
 })

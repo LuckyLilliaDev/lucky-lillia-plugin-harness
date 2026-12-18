@@ -1,5 +1,7 @@
-// What other plugins see of harness: `ctx.tools` / `ctx.tool()` to give the AI tools, `ctx.agent` to look at its
-// sessions. Import the types only (`import type ... from '@luckylillia-dev/plugin-harness'`), never the code.
+// What other plugins see of harness: `ctx.agent` to look at its sessions, and the tools registry, `ctx.tools` /
+// `ctx.tool()`, that gives the AI tools. Newer Bots have that registry in the core; harness provides one of the same
+// shape only on a Bot without it. Either way harness runs the calls of its sessions itself (policies, approval, the
+// harness/tool-* hooks). Import the types only (`import type ... from '@luckylillia-dev/plugin-harness'`), never the code.
 import type { Schema } from '@luckylillia-dev/plugin-sdk'
 import type { ChatPart, ToolCall, ToolSpec } from './ai.js'
 
@@ -63,17 +65,20 @@ export interface AgentSession {
   send(text: string): Promise<void>
 }
 
+/**
+ * The tools registry, `ctx.tools`: the Bot core's, or harness's own on a Bot without one. It only keeps tools: it has
+ * no execute(); harness runs the calls of its sessions, and an MCP server may run them its own way.
+ */
 export interface Tools {
-  /** Returns its disposal; the registering plugin's disposal removes it anyway */
+  /** Returns its disposal; the registering plugin's disposal removes it anyway. A name taken already throws */
   register<A>(tool: ToolDefinition<A>): () => void
   /** The same as `ctx.tool()` and register() */
   tool<A>(tool: ToolDefinition<A>): () => void
   /** By name */
-  list(): ToolDefinition[]
-  /** What the model is sent */
-  specs(): ToolSpec[]
-  /** Runs a call of the model; only for sessions harness made, anything else throws */
-  execute(session: AgentSession, call: ToolCall, signal: AbortSignal): Promise<ToolResult>
+  list(filter?: (tool: ToolDefinition) => boolean): ToolDefinition[]
+  get(name: string): ToolDefinition | undefined
+  /** What a model is sent, by name */
+  specs(filter?: (tool: ToolDefinition) => boolean): ToolSpec[]
 }
 
 export interface AgentSessionInfo {
@@ -119,8 +124,9 @@ export interface ToolBlock {
 
 declare module 'cordis' {
   interface Context {
+    // Shaped exactly as the core registry: give way to the SDK's own declaration once harness builds against it
     tools: Tools
-    /** Registers a tool for the AI; needs `tools` in `inject` (optional: harness may not be installed) */
+    /** Registers a tool for the AI; needs `tools` in `inject` (optional: an older Bot without harness has no registry) */
     tool<A>(tool: ToolDefinition<A>): () => void
     agent: Agent
   }

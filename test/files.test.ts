@@ -4,7 +4,7 @@ import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Context } from '@luckylillia-dev/plugin-sdk'
 import { AgentSession } from '../src/agent/session.js'
-import { ToolService, type ToolSettings } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry, type ToolSettings } from '../src/tools-service/index.js'
 import { applyEdit, registerFileTools } from '../src/tools/files/index.js'
 import { createSandbox, PathError, resolvePath, type Sandbox } from '../src/tools/files/paths.js'
 
@@ -129,11 +129,12 @@ describe('createSandbox and resolvePath', () => {
   })
 })
 
-describe('Built-in file tools via ToolService and AgentSession', () => {
+describe('Built-in file tools via ToolExecutor and AgentSession', () => {
   let rootDir: string
   let workspaceDir: string
   let readableDir: string
   let ctx: Context
+  let tools: ToolExecutor
   let session: AgentSession
   let callCounter = 0
 
@@ -151,7 +152,8 @@ describe('Built-in file tools via ToolService and AgentSession', () => {
     const settings: { current: ToolSettings } = {
       current: { policies: {}, outputLimit: 50_000 },
     }
-    await ctx.plugin(ToolService, settings)
+    await ctx.plugin(ToolRegistry)
+    tools = new ToolExecutor(ctx, () => ctx.get('tools'), settings)
     registerFileTools(ctx, sandbox)
 
     session = new AgentSession('qq:100/200', sandbox.workspace, 'test-model', {
@@ -167,7 +169,7 @@ describe('Built-in file tools via ToolService and AgentSession', () => {
 
   function exec(name: string, args: Record<string, unknown> = {}) {
     callCounter++
-    return ctx.tools.execute(
+    return tools.execute(
       session,
       { id: `call-${callCounter}`, name, arguments: JSON.stringify(args) },
       new AbortController().signal,

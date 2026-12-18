@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, Schema } from '@luckylillia-dev/plugin-sdk'
 import { AgentSession, type ChatBinding } from '../src/agent/session.js'
 import type { ToolCall } from '../src/ai.js'
-import { ToolService, type ToolSettings } from '../src/tools-service/index.js'
+import { CORE_TOOLS_ENTRY, coreHasTools, setupTools, ToolExecutor, ToolRegistry, type ToolSettings } from '../src/tools-service/index.js'
 import { toJsonSchema } from '../src/tools-service/schema.js'
 import { truncateResult, truncateText } from '../src/tools-service/truncate.js'
 import type { AgentSession as PublicAgentSession, ToolDefinition } from '../src/types.js'
+import { FakeCoreTools } from './fake-core-tools.js'
 
 function makeCall(name: string, args: unknown = {}, id = 'call-1'): ToolCall {
   return {
@@ -200,8 +201,9 @@ describe('truncateText and truncateResult', () => {
   })
 })
 
-describe('ToolService', () => {
+describe('ToolRegistry and ToolExecutor (harness\'s own registry)', () => {
   const contexts: Context[] = []
+  let tools: ToolExecutor
 
   afterEach(async () => {
     while (contexts.length) {
@@ -218,8 +220,9 @@ describe('ToolService', () => {
         outputLimit: overrides.outputLimit ?? 10_000,
       },
     }
-    await ctx.plugin(ToolService, settings)
-    return { ctx, settings }
+    await ctx.plugin(ToolRegistry)
+    tools = new ToolExecutor(ctx, () => ctx.get('tools'), settings)
+    return { ctx, settings, tools }
   }
 
   function echoTool(overrides: Partial<ToolDefinition> = {}): ToolDefinition {
@@ -315,7 +318,7 @@ describe('ToolService', () => {
       send: async () => {},
     }
     await expect(
-      ctx.tools.execute(forged, makeCall('echo', { text: 'hi' }), new AbortController().signal),
+      tools.execute(forged, makeCall('echo', { text: 'hi' }), new AbortController().signal),
     ).rejects.toThrow('harness tools only run in sessions harness made')
   })
 
@@ -325,7 +328,7 @@ describe('ToolService', () => {
     ctx.tool(echoTool({ name: 'beta' }))
     const session = new AgentSession('qq:1/2', '/tmp', 'test-model', makeBinding())
 
-    const res = await ctx.tools.execute(session, makeCall('missing', {}), new AbortController().signal)
+    const res = await tools.execute(session, makeCall('missing', {}), new AbortController().signal)
     expect(res.isError).toBe(true)
     expect(res.content).toContain('missing')
     expect(res.content).toContain('alpha')
@@ -337,14 +340,14 @@ describe('ToolService', () => {
     ctx.tool(echoTool())
     const session = new AgentSession('qq:1/2', '/tmp', 'test-model', makeBinding())
 
-    const badJson = await ctx.tools.execute(session, makeCall('echo', '{not json'), new AbortController().signal)
+    const badJson = await tools.execute(session, makeCall('echo', '{not json'), new AbortController().signal)
     expect(badJson.isError).toBe(true)
     expect(badJson.content).toContain('JSON')
 
-    const badArgs = await ctx.tools.execute(session, makeCall('echo', { text: 123 }), new AbortController().signal)
+    const badArgs = await tools.execute(session, makeCall('echo', { text: 123 }), new AbortController().signal)
     expect(badArgs.isError).toBe(true)
 
-    const missingRequired = await ctx.tools.execute(session, makeCall('echo', ''), new AbortController().signal)
+    const missingRequired = await tools.execute(session, makeCall('echo', ''), new AbortController().signal)
     expect(missingRequired.isError).toBe(true)
   })
 
@@ -359,7 +362,7 @@ describe('ToolService', () => {
       event.args = { text: `rewritten:${event.args.text}` }
       return next()
     })
-    const res1 = await ctx.tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
+    const res1 = await tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
     expect(res1.isError).toBeFalsy()
     expect(res1.content).toBe('ran:rewritten:orig')
     expect(execSpy).toHaveBeenCalledTimes(1)
@@ -370,7 +373,7 @@ describe('ToolService', () => {
       event.args = { text: 999 }
       return next()
     })
-    const resInvalid = await ctx.tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
+    const resInvalid = await tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
     expect(resInvalid.isError).toBe(true)
     expect(execSpy).toHaveBeenCalledTimes(1)
     offBadRewrite()
@@ -379,7 +382,7 @@ describe('ToolService', () => {
     const offBlock = ctx.on('harness/tool-before', () => {
       return { block: true, reason: 'blocked by guard' }
     })
-    const resBlocked = await ctx.tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
+    const resBlocked = await tools.execute(session, makeCall('echo', { text: 'orig' }), new AbortController().signal)
     expect(resBlocked.isError).toBe(true)
     expect(resBlocked.content).toBe('blocked by guard')
     expect(execSpy).toHaveBeenCalledTimes(1)
@@ -396,7 +399,7 @@ describe('ToolService', () => {
       return { ...current, content: `${current.content}-EXPANDED-BEYOND-LIMIT`, details: { tagged: true } }
     })
 
-    const res = await ctx.tools.execute(session, makeCall('echo', { text: 'hi' }), new AbortController().signal)
+    const res = await tools.execute(session, makeCall('echo', { text: 'hi' }), new AbortController().signal)
     expect(res.details).toEqual({ tagged: true })
     expect(typeof res.content).toBe('string')
     expect((res.content as string).startsWith('hi-EXPANDE\n\n[')).toBe(true)
@@ -418,22 +421,22 @@ describe('ToolService', () => {
     ctx.tool(echoTool({ name: 'ro_deny', readonly: true, policy: 'deny', execute: customDenyExec }))
 
     // readonly defaults to allow (no approve)
-    const r1 = await ctx.tools.execute(session, makeCall('ro_tool', { text: 'a' }), new AbortController().signal)
+    const r1 = await tools.execute(session, makeCall('ro_tool', { text: 'a' }), new AbortController().signal)
     expect(r1.content).toBe('read-ok')
     expect(approveSpy).toHaveBeenCalledTimes(0)
 
     // write defaults to ask (calls approve)
-    const r2 = await ctx.tools.execute(session, makeCall('rw_tool', { text: 'a' }), new AbortController().signal)
+    const r2 = await tools.execute(session, makeCall('rw_tool', { text: 'a' }), new AbortController().signal)
     expect(r2.content).toBe('write-ok')
     expect(approveSpy).toHaveBeenCalledTimes(1)
 
     // tool policy 'allow' overrides write default
-    const r3 = await ctx.tools.execute(session, makeCall('rw_allow', { text: 'a' }), new AbortController().signal)
+    const r3 = await tools.execute(session, makeCall('rw_allow', { text: 'a' }), new AbortController().signal)
     expect(r3.content).toBe('custom-allow-ok')
     expect(approveSpy).toHaveBeenCalledTimes(1)
 
     // tool policy 'deny' blocks execution
-    const r4 = await ctx.tools.execute(session, makeCall('ro_deny', { text: 'a' }), new AbortController().signal)
+    const r4 = await tools.execute(session, makeCall('ro_deny', { text: 'a' }), new AbortController().signal)
     expect(r4.isError).toBe(true)
     expect(customDenyExec).not.toHaveBeenCalled()
 
@@ -444,32 +447,32 @@ describe('ToolService', () => {
       rw_allow: 'ask',
     }
 
-    const r5 = await ctx.tools.execute(session, makeCall('ro_tool', { text: 'a' }), new AbortController().signal)
+    const r5 = await tools.execute(session, makeCall('ro_tool', { text: 'a' }), new AbortController().signal)
     expect(r5.isError).toBe(true)
     expect(readExec).toHaveBeenCalledTimes(1)
 
-    const r6 = await ctx.tools.execute(session, makeCall('ro_deny', { text: 'a' }), new AbortController().signal)
+    const r6 = await tools.execute(session, makeCall('ro_deny', { text: 'a' }), new AbortController().signal)
     expect(r6.isError).toBeFalsy()
     expect(r6.content).toBe('never')
 
-    const r7 = await ctx.tools.execute(session, makeCall('rw_allow', { text: 'a' }), new AbortController().signal)
+    const r7 = await tools.execute(session, makeCall('rw_allow', { text: 'a' }), new AbortController().signal)
     expect(r7.content).toBe('custom-allow-ok')
     expect(approveSpy).toHaveBeenCalledTimes(2)
 
     // global defaultPolicy overrides tool defaults, while per-tool policies still take precedence
     settings.current.defaultPolicy = 'allow'
     settings.current.policies = { rw_allow: 'deny' }
-    const r8 = await ctx.tools.execute(session, makeCall('rw_tool', { text: 'auto' }), new AbortController().signal)
+    const r8 = await tools.execute(session, makeCall('rw_tool', { text: 'auto' }), new AbortController().signal)
     expect(r8.isError).toBeFalsy()
     expect(approveSpy).toHaveBeenCalledTimes(2)
-    const r9 = await ctx.tools.execute(session, makeCall('rw_allow', { text: 'blocked' }), new AbortController().signal)
+    const r9 = await tools.execute(session, makeCall('rw_allow', { text: 'blocked' }), new AbortController().signal)
     expect(r9.isError).toBe(true)
 
     settings.current.defaultPolicy = 'deny'
     settings.current.policies = { ro_tool: 'allow' }
-    const r10 = await ctx.tools.execute(session, makeCall('rw_tool', { text: 'denied' }), new AbortController().signal)
+    const r10 = await tools.execute(session, makeCall('rw_tool', { text: 'denied' }), new AbortController().signal)
     expect(r10.isError).toBe(true)
-    const r11 = await ctx.tools.execute(session, makeCall('ro_tool', { text: 'allowed' }), new AbortController().signal)
+    const r11 = await tools.execute(session, makeCall('ro_tool', { text: 'allowed' }), new AbortController().signal)
     expect(r11.isError).toBeFalsy()
   })
 
@@ -502,13 +505,13 @@ describe('ToolService', () => {
     }))
 
     // Custom preview + allowed
-    const r1 = await ctx.tools.execute(session, makeCall('custom_preview_tool', { text: 'file.ts' }), new AbortController().signal)
+    const r1 = await tools.execute(session, makeCall('custom_preview_tool', { text: 'file.ts' }), new AbortController().signal)
     expect(r1.content).toBe('executed')
     expect(seenTexts[0]).toBe('Confirm action on: file.ts')
     expect(execSpy).toHaveBeenCalledTimes(1)
 
     // Default preview + denied with reason
-    const r2 = await ctx.tools.execute(session, makeCall('default_preview_tool', { text: 'secret' }), new AbortController().signal)
+    const r2 = await tools.execute(session, makeCall('default_preview_tool', { text: 'secret' }), new AbortController().signal)
     expect(r2.isError).toBe(true)
     expect(r2.content).toBe('owner declined')
     expect(seenTexts[1]).toContain('default_preview_tool')
@@ -516,14 +519,14 @@ describe('ToolService', () => {
     expect(execSpy).toHaveBeenCalledTimes(1)
 
     // Denied without custom reason uses default message
-    const r3 = await ctx.tools.execute(session, makeCall('default_preview_tool', { text: 'again' }), new AbortController().signal)
+    const r3 = await tools.execute(session, makeCall('default_preview_tool', { text: 'again' }), new AbortController().signal)
     expect(r3.isError).toBe(true)
     expect(r3.content).toBe('主人没有同意')
     expect(execSpy).toHaveBeenCalledTimes(1)
 
     // Throwing preview returns error without calling approve
     const beforeCount = approveSpy.mock.calls.length
-    const r4 = await ctx.tools.execute(session, makeCall('broken_preview_tool', { text: 'x' }), new AbortController().signal)
+    const r4 = await tools.execute(session, makeCall('broken_preview_tool', { text: 'x' }), new AbortController().signal)
     expect(r4.isError).toBe(true)
     expect(r4.content).toContain('preview failed')
     expect(approveSpy.mock.calls.length).toBe(beforeCount)
@@ -548,7 +551,7 @@ describe('ToolService', () => {
       }),
     })
 
-    const timeoutRes = await ctx.tools.execute(session, makeCall('slow_tool', {}), new AbortController().signal)
+    const timeoutRes = await tools.execute(session, makeCall('slow_tool', {}), new AbortController().signal)
     expect(timeoutRes.isError).toBe(true)
     expect(timeoutRes.content).toContain('超时')
     expect(timeoutSignalAborted).toBe(true)
@@ -564,7 +567,7 @@ describe('ToolService', () => {
     })
     const alreadyAborted = new AbortController()
     alreadyAborted.abort()
-    const preAbortedRes = await ctx.tools.execute(session, makeCall('cancellable', {}), alreadyAborted.signal)
+    const preAbortedRes = await tools.execute(session, makeCall('cancellable', {}), alreadyAborted.signal)
     expect(preAbortedRes.isError).toBe(true)
     expect(preAbortedRes.content).toBe('已取消')
     expect(execNever).not.toHaveBeenCalled()
@@ -584,7 +587,7 @@ describe('ToolService', () => {
       }),
     })
     const controller = new AbortController()
-    const pending = ctx.tools.execute(session, makeCall('hang_tool', {}), controller.signal)
+    const pending = tools.execute(session, makeCall('hang_tool', {}), controller.signal)
     setTimeout(() => controller.abort(new Error('user stop')), 20)
     const abortedRes = await pending
     expect(abortedRes.isError).toBe(true)
@@ -601,8 +604,70 @@ describe('ToolService', () => {
         throw new Error('kaboom')
       },
     })
-    const errRes = await ctx.tools.execute(session, makeCall('boom_tool', {}), new AbortController().signal)
+    const errRes = await tools.execute(session, makeCall('boom_tool', {}), new AbortController().signal)
     expect(errRes.isError).toBe(true)
     expect(errRes.content).toContain('kaboom')
+  })
+})
+
+describe('setupTools: the core registry when the Bot has one, harness\'s own otherwise', () => {
+  const contexts: Context[] = []
+  const settings = { current: { policies: { core_tool: 'allow' as const }, outputLimit: 10_000 } }
+  const coreTool: ToolDefinition = {
+    name: 'core_tool',
+    description: 'Registered into the core registry',
+    parameters: Schema.object({ text: Schema.string().required() }),
+    async execute({ text }) {
+      return { content: `core:${text}` }
+    },
+  }
+
+  afterEach(async () => {
+    while (contexts.length) await contexts.pop()!.fiber.dispose()
+  })
+
+  function context(entries?: string[]) {
+    const ctx = new Context()
+    contexts.push(ctx)
+    if (entries) ctx.provide('plugins', { list: () => entries.map(name => ({ name })) })
+    return ctx
+  }
+
+  it('provides harness\'s own registry on an older core: no builtin:tools entry, no tools service', () => {
+    const ctx = context(['builtin:commands', '@luckylillia-dev/plugin-harness'])
+    expect(coreHasTools(ctx)).toBe(false)
+    const { executor, provided } = setupTools(ctx, settings)
+    expect(provided).toBe(true)
+    expect(ctx.get('tools') instanceof ToolRegistry).toBe(true)
+    ctx.tool(coreTool)
+    expect(executor.list().map(tool => tool.name)).toEqual(['core_tool'])
+  })
+
+  it('provides nothing when the core lists builtin:tools, even before its service is up, and runs the core\'s tools once it is', async () => {
+    const ctx = context(['builtin:commands', CORE_TOOLS_ENTRY])
+    expect(coreHasTools(ctx)).toBe(true)
+    const { executor, provided } = setupTools(ctx, settings)
+    expect(provided).toBe(false)
+    expect(ctx.get('tools', false) === undefined).toBe(true)
+    expect(executor.specs()).toEqual([])
+
+    await ctx.plugin(FakeCoreTools)
+    expect(ctx.get('tools') instanceof FakeCoreTools).toBe(true)
+    ctx.tool(coreTool)
+    expect(executor.specs().map(spec => spec.name)).toEqual(['core_tool'])
+    const session = new AgentSession('qq:1/2', '/tmp', 'test-model', makeBinding())
+    const result = await executor.execute(session, makeCall('core_tool', { text: 'hi' }), new AbortController().signal)
+    expect(result).toEqual({ content: 'core:hi' })
+  })
+
+  it('provides nothing when a tools service is there already', async () => {
+    const ctx = context()
+    await ctx.plugin(FakeCoreTools)
+    expect(coreHasTools(ctx)).toBe(true)
+    const { executor, provided } = setupTools(ctx, settings)
+    expect(provided).toBe(false)
+    expect(ctx.get('tools') instanceof FakeCoreTools).toBe(true)
+    ctx.tool(coreTool)
+    expect(executor.get('core_tool')).toBe(coreTool)
   })
 })

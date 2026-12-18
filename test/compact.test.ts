@@ -23,7 +23,7 @@ import {
 import { SessionManager, SessionStore, type ChatBinding } from '../src/agent/index.js'
 import type { LoopSettings } from '../src/agent/loop.js'
 import { AgentSession, messagesOf, type SessionEvent } from '../src/agent/session.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 
 interface RecordedRequest {
   messages: ChatMessage[]
@@ -125,8 +125,8 @@ afterEach(async () => {
 async function createEnv(loop?: Partial<LoopSettings>) {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'harness-compact-test-'))
   const ctx = new Context()
-  await ctx.plugin(ToolService, { current: { policies: {}, outputLimit: 100_000 } })
-  const tools = ctx.get('tools') as ToolService
+  await ctx.plugin(ToolRegistry)
+  const tools = new ToolExecutor(ctx, () => ctx.get('tools'), { current: { policies: {}, outputLimit: 100_000 } })
   const settings: LoopSettings = {
     ai: 'fake',
     model: 'fake-model',
@@ -159,7 +159,7 @@ async function createEnv(loop?: Partial<LoopSettings>) {
       m.dispose()
       await m.idle()
     }
-    await ctx.registry.delete(ToolService)
+    await ctx.registry.delete(ToolRegistry)
     await rm(dir, { recursive: true, force: true })
   })
 

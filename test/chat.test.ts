@@ -12,7 +12,7 @@ import { chatKey, plainText, registerChat, sessionKey } from '../src/chat/index.
 import { findMarkdownImages, inspectImage, prepareMarkdownMedia } from '../src/chat/media.js'
 import { Outbox, PART_LENGTH, splitText } from '../src/chat/outbox.js'
 import { matchesOwner, Owners } from '../src/chat/owners.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 import type { ApprovalRequest } from '../src/tools-service/guard.js'
 import { createSandbox } from '../src/tools/files/paths.js'
 import type { DeployPaths } from '../src/tools/framework/deploy.js'
@@ -655,8 +655,8 @@ describe('chat/index (registerChat)', () => {
     }
     app.ctx.provide('plugins', mockPlugins)
 
-    await app.ctx.plugin(ToolService, { current: { policies: {}, outputLimit: 50_000 } })
-    const tools = app.ctx.get('tools') as ToolService
+    await app.ctx.plugin(ToolRegistry)
+    const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { policies: {}, outputLimit: 50_000 } })
 
     const manager = new SessionManager({
       workspace,
@@ -689,7 +689,7 @@ describe('chat/index (registerChat)', () => {
       approvals.dispose()
       manager.dispose()
       await manager.idle()
-      await app.ctx.registry.delete(ToolService)
+      await app.ctx.registry.delete(ToolRegistry)
       await app.dispose()
     })
 

@@ -3,7 +3,7 @@ import { createTestApp, type TestApp, type TestBot } from '@luckylillia-dev/plug
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentSession, type ChatBinding } from '../src/agent/session.js'
 import type { ToolCall } from '../src/ai.js'
-import { ToolService, type ToolSettings } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry, type ToolSettings } from '../src/tools-service/index.js'
 import {
   HARNESS_COMMANDS,
   parseChatKey,
@@ -32,7 +32,7 @@ function makeCall(args: unknown = {}, id = 'call-1'): ToolCall {
 interface HarnessTestFixture {
   app: TestApp
   bot: TestBot
-  tools: ToolService
+  tools: ToolExecutor
   session: AgentSession
   approve: ReturnType<typeof vi.fn<ChatBinding['approve']>>
 }
@@ -47,7 +47,7 @@ async function setup(options: { withBot?: boolean; owners?: string[]; chat?: str
   const settings: { current: ToolSettings } = {
     current: { policies: {}, outputLimit: 20_000 },
   }
-  await app.ctx.plugin(ToolService, settings)
+  await app.ctx.plugin(ToolRegistry)
   registerCommandTools(app.ctx)
 
   app.ctx.command('greet <who:string>', '打招呼')
@@ -77,7 +77,7 @@ async function setup(options: { withBot?: boolean; owners?: string[]; chat?: str
   return {
     app,
     bot: bot!,
-    tools: app.ctx.tools as ToolService,
+    tools: new ToolExecutor(app.ctx, () => app.ctx.get('tools'), settings),
     session,
     approve,
   }

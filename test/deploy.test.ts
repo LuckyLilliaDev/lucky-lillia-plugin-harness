@@ -5,7 +5,7 @@ import path from 'node:path'
 import { Context, Schema, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentSession, type ChatBinding } from '../src/agent/session.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 import {
   approvalText,
   deploy,
@@ -628,7 +628,7 @@ describe('deploy and rollback lifecycle', () => {
   })
 })
 
-describe('registerFrameworkTools via ToolService', () => {
+describe('registerFrameworkTools via ToolRegistry and ToolExecutor', () => {
   async function setupFrameworkTools(opts?: {
     entries?: PluginStatus[]
     logs?: LogRecord[]
@@ -668,7 +668,7 @@ describe('registerFrameworkTools via ToolService', () => {
     const ctx = new Context()
     ctx.provide('plugins', mock.api)
     ctx.provide('logs', logsApi)
-    await ctx.plugin(ToolService, { current: { policies: {}, outputLimit: 100_000 } })
+    await ctx.plugin(ToolRegistry)
     await ctx.plugin({
       name: 'framework-tools-test',
       inject: ['tools', 'plugins'],
@@ -679,7 +679,7 @@ describe('registerFrameworkTools via ToolService', () => {
     // Allow child ctx.inject(['logs'], ...) fiber to settle
     await new Promise(resolve => setImmediate(resolve))
 
-    const tools = ctx.get('tools') as ToolService
+    const tools = new ToolExecutor(ctx, () => ctx.get('tools'), { current: { policies: {}, outputLimit: 100_000 } })
     const binding: ChatBinding = {
       send: async () => {},
       approve: opts?.approve ?? (async () => ({ allowed: true })),
@@ -687,7 +687,7 @@ describe('registerFrameworkTools via ToolService', () => {
     const session = new AgentSession('qq:1/private:owner', workspace, 'test-model', binding)
 
     cleanups.push(async () => {
-      await ctx.registry.delete(ToolService)
+      await ctx.registry.delete(ToolRegistry)
     })
 
     const runTool = (name: string, args: Record<string, unknown> = {}, id = `call_${Math.random().toString(36).slice(2)}`) =>

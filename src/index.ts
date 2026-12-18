@@ -12,7 +12,7 @@ import { ApprovalGate } from './chat/approval.js'
 import { registerChat, type GroupContextConfig } from './chat/index.js'
 import { classifyMeaninglessMessage } from './chat/meaningless.js'
 import { Owners } from './chat/owners.js'
-import { ToolService, type DefaultToolPolicy, type ToolSettings } from './tools-service/index.js'
+import { setupTools, type DefaultToolPolicy, type ToolSettings } from './tools-service/index.js'
 import { registerBotTools, type AutoMuteSetting } from './tools/bots/index.js'
 import { registerChatTools } from './tools/chat/index.js'
 import { registerCommandTools } from './tools/commands/index.js'
@@ -294,8 +294,10 @@ export async function apply(ctx: Context, raw?: RawConfig) {
     disposed = true
   })
 
-  // Register ToolService synchronously so ctx.tools and ctx.tool() are immediately available
-  const tools = new ToolService(ctx, toolSettings)
+  // The Bot core's tools registry when it has one (newer cores), else harness's own, provided here for older cores;
+  // harness runs its sessions' calls over it either way
+  const { executor: tools, provided: ownRegistry } = setupTools(ctx, toolSettings)
+  ctx.logger('harness').debug(ownRegistry ? 'no tools registry on this Bot: harness provides ctx.tools' : 'using the Bot\'s tools registry')
 
   const dataDir = await ctx.storage.dir()
   if (disposed) return
@@ -478,14 +480,18 @@ export async function apply(ctx: Context, raw?: RawConfig) {
     void store.flush()
   })
 
-  registerFileTools(ctx, sandbox)
-  registerDevTools(ctx, sandbox)
-  registerExecTools(ctx, sandbox)
-  registerWebTools(ctx)
-  registerCommandTools(ctx)
-  registerFrameworkTools(ctx, paths)
-  registerChatTools(ctx, { daily, manager, model: modelLabel, ownerNotes, tasks, sandbox })
-  registerBotTools(ctx, { owners, sandbox })
+  // Harness's own tools go into whichever registry ctx.tools is, through inject: harness's ctx sees the core's only
+  // that way, and they come back if the registry restarts. With harness's own they arrive once harness is up
+  ctx.inject(['tools'], (scope) => {
+    registerFileTools(scope, sandbox)
+    registerDevTools(scope, sandbox)
+    registerExecTools(scope, sandbox)
+    registerWebTools(scope)
+    registerCommandTools(scope)
+    registerFrameworkTools(scope, paths)
+    registerChatTools(scope, { daily, manager, model: modelLabel, ownerNotes, tasks, sandbox })
+    registerBotTools(scope, { owners, sandbox })
+  })
   registerChat(ctx, {
     manager,
     approvals,

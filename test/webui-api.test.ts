@@ -12,7 +12,7 @@ import type { SessionEvent } from '../src/agent/session.js'
 import { ApprovalGate } from '../src/chat/approval.js'
 import { Owners } from '../src/chat/owners.js'
 import type { ApprovalRequest } from '../src/tools-service/guard.js'
-import { ToolService } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry } from '../src/tools-service/index.js'
 import type { ToolDefinition } from '../src/types.js'
 import { createHarnessApiHandler } from '../src/webui/api.js'
 
@@ -120,8 +120,8 @@ async function setupApiEnv(options: { script?: ScriptStep[]; owners?: string[]; 
   const dailyBudgetLimit = options.dailyBudget ?? 500_000
   const daily = new DailyBudget(path.join(dir, 'daily-budget.json'), () => dailyBudgetLimit)
 
-  await app.ctx.plugin(ToolService, { current: { policies: {}, outputLimit: 30_000 } })
-  const tools = app.ctx.get('tools') as ToolService
+  await app.ctx.plugin(ToolRegistry)
+  const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { policies: {}, outputLimit: 30_000 } })
   const ai = createScriptedAi(options.script ?? [])
   const manager = new SessionManager({
     workspace,
@@ -152,7 +152,7 @@ async function setupApiEnv(options: { script?: ScriptStep[]; owners?: string[]; 
     manager.dispose()
     await manager.idle()
     await store.flush()
-    await app.ctx.registry.delete(ToolService)
+    await app.ctx.registry.delete(ToolRegistry)
     await app.dispose()
   })
 

@@ -11,14 +11,14 @@ import {
 } from '../agent/store.js'
 import type { ApprovalAction, ApprovalGate } from '../chat/approval.js'
 import type { Owners } from '../chat/owners.js'
-import type { ToolService } from '../tools-service/index.js'
+import type { ToolExecutor } from '../tools-service/index.js'
 import type { TodoItem } from '../types.js'
 
 const MAX_INLINE_IMAGE_BYTES = 500 * 1024
 const VALID_ACTIONS = new Set<ApprovalAction>(['allow', 'deny', 'allow-session'])
 
 export interface HarnessApiDeps {
-  tools: ToolService
+  tools: Pick<ToolExecutor, 'list'>
   manager: SessionManager
   approvals: ApprovalGate
   owners: Owners

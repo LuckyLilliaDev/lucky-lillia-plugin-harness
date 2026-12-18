@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context, Service } from '@luckylillia-dev/plugin-sdk'
 import { AgentSession } from '../src/agent/session.js'
 import type { ApprovalAnswer, ApprovalRequest } from '../src/tools-service/guard.js'
-import { ToolService, type ToolSettings } from '../src/tools-service/index.js'
+import { ToolExecutor, ToolRegistry, type ToolSettings } from '../src/tools-service/index.js'
 import type { RunResult } from '../src/tools/dev/run.js'
 import {
   fetchPackageInfo,
@@ -130,6 +130,7 @@ describe('exec and deps_add tools', () => {
   let outsideDir: string
   let sandbox: Sandbox
   let ctx: Context
+  let tools: ToolExecutor
   let session: AgentSession
   let approveSpy: ReturnType<typeof vi.fn<(req: ApprovalRequest) => Promise<ApprovalAnswer>>>
   let fetchPkgMock: ReturnType<typeof vi.fn<(spec: string, signal?: AbortSignal) => Promise<PackageInfo>>>
@@ -162,7 +163,8 @@ describe('exec and deps_add tools', () => {
     const settings: { current: ToolSettings } = {
       current: { policies: {}, outputLimit: 50_000 },
     }
-    await ctx.plugin(ToolService, settings)
+    await ctx.plugin(ToolRegistry)
+    tools = new ToolExecutor(ctx, () => ctx.get('tools'), settings)
     registerExecTools(ctx, sandbox, {
       fetchPkg: fetchPkgMock,
       runInstall: runInstallMock,
@@ -181,7 +183,7 @@ describe('exec and deps_add tools', () => {
 
   function invoke(name: string, args: Record<string, unknown> = {}) {
     callCounter++
-    return ctx.tools.execute(
+    return tools.execute(
       session,
       { id: `call-${callCounter}`, name, arguments: JSON.stringify(args) },
       new AbortController().signal,
@@ -358,6 +360,7 @@ describe('web_fetch tool and helpers', () => {
   let rootDir: string
   let workspaceDir: string
   let ctx: Context
+  let tools: ToolExecutor
   let session: AgentSession
   let approveSpy: ReturnType<typeof vi.fn<(req: ApprovalRequest) => Promise<ApprovalAnswer>>>
   let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
@@ -378,7 +381,8 @@ describe('web_fetch tool and helpers', () => {
     const settings: { current: ToolSettings } = {
       current: { policies: {}, outputLimit: 50_000 },
     }
-    await ctx.plugin(ToolService, settings)
+    await ctx.plugin(ToolRegistry)
+    tools = new ToolExecutor(ctx, () => ctx.get('tools'), settings)
     registerWebTools(ctx)
 
     session = new AgentSession('qq:100/200', sandbox.workspace, 'test-model', {
@@ -395,7 +399,7 @@ describe('web_fetch tool and helpers', () => {
 
   function invoke(args: Record<string, unknown>) {
     callCounter++
-    return ctx.tools.execute(
+    return tools.execute(
       session,
       { id: `call-${callCounter}`, name: 'web_fetch', arguments: JSON.stringify(args) },
       new AbortController().signal,
