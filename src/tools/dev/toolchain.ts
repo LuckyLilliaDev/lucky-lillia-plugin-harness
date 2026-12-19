@@ -98,8 +98,10 @@ export function resolveToolchain(): Toolchain {
     if (dir) links.set(name, dir)
   }
   const copies = new Map<string, string>([[SDK, sdk]])
-  const timer = findPackage('@cordisjs/plugin-timer', HERE) ?? findPackage('@cordisjs/plugin-timer', sdk)
-  if (timer) copies.set('@cordisjs/plugin-timer', timer)
+  for (const timerPkg of ['@cordisjs/timer', '@cordisjs/plugin-timer']) {
+    const timer = findPackage(timerPkg, HERE) ?? findPackage(timerPkg, sdk)
+    if (timer) copies.set(timerPkg, timer)
+  }
   return { scaffold, links, copies }
 }
 
