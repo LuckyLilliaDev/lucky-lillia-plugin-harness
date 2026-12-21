@@ -132,22 +132,8 @@ describe('Harness x Gemini native API end-to-end', () => {
     app = await createTestApp()
     // Published aiprovider@1.2.0 still injects legacy `http`, while SDK 1.3.0's createTestApp provides `std:http`.
     if (!app.ctx.get('http' as never)) {
-      const stdHttp = (app.ctx as any).std.http
       app.ctx.provide('http' as never, {
-        fetch: (url: string | URL, init: RequestInit = {}, opts: Record<string, any> = {}) => {
-          const headers = init.headers instanceof Headers
-            ? Object.fromEntries(init.headers.entries())
-            : Array.isArray(init.headers)
-              ? Object.fromEntries(init.headers)
-              : (init.headers as Record<string, string> | undefined)
-          return stdHttp(String(url), {
-            ...opts,
-            method: init.method,
-            headers,
-            ...(init.body !== undefined && init.body !== null ? { data: init.body } : {}),
-            signal: init.signal ?? opts.signal ?? undefined,
-          })
-        },
+        fetch: (url: string | URL, init?: RequestInit) => globalThis.fetch(url, init),
       })
     }
     await app.ctx.plugin(AiProviderPlugin, {
