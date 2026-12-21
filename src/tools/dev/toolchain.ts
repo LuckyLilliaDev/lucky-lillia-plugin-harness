@@ -86,7 +86,7 @@ export function resolveToolchain(): Toolchain {
     .find(file => existsSync(file) && existsSync(path.join(file, '..', '..', 'template', 'package.json')))
   if (!scaffold) throw new ToolchainError(`找不到 ${SDK} 的插件模板（luckylillia-plugin create），无法创建插件`)
   const links = new Map<string, string>()
-  for (const name of SHARED) {
+  for (const name of [...SHARED, 'undici']) {
     const dir = sharedPackage(name)
     if (dir) links.set(name, dir)
   }
@@ -98,9 +98,20 @@ export function resolveToolchain(): Toolchain {
     if (dir) links.set(name, dir)
   }
   const copies = new Map<string, string>([[SDK, sdk]])
-  for (const timerPkg of ['@cordisjs/timer', '@cordisjs/plugin-timer']) {
-    const timer = findPackage(timerPkg, HERE) ?? findPackage(timerPkg, sdk)
-    if (timer) copies.set(timerPkg, timer)
+  const walkRuntimeDeps = (pkgName: string, fromDir: string) => {
+    const found = findPackage(pkgName, fromDir) ?? findPackage(pkgName, HERE) ?? findPackage(pkgName, sdk)
+    if (!found || copies.has(pkgName) || links.has(pkgName)) return
+    if (pkgName.startsWith('@cordisjs/')) copies.set(pkgName, found)
+    else links.set(pkgName, found)
+    try {
+      const depMeta = JSON.parse(readFileSync(path.join(found, 'package.json'), 'utf8'))
+      for (const child of Object.keys(depMeta.dependencies ?? {})) {
+        walkRuntimeDeps(child, found)
+      }
+    } catch {}
+  }
+  for (const runtimePkg of ['@cordisjs/timer', '@cordisjs/http', '@cordisjs/plugin-timer']) {
+    walkRuntimeDeps(runtimePkg, HERE)
   }
   return { scaffold, links, copies }
 }

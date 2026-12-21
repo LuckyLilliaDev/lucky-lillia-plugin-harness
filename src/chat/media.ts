@@ -127,11 +127,11 @@ async function uploadQQMedia(
   if (!prepared?.upload_id || !/^https:\/\//i.test(prepared.presigned_url ?? '')) {
     throw new Error('QQ media API returned invalid presigned_url')
   }
-  const http = ctx.get('http') as Http | undefined
+  const http = ctx.get('std:http') as Http | undefined
   const response = http
-    ? await http.fetch(prepared.presigned_url, {
+    ? await http(prepared.presigned_url, {
         method: 'PUT',
-        body: new Uint8Array(buf),
+        data: new Uint8Array(buf),
         headers: { 'Content-Type': mime },
         redirect: 'error',
         signal: AbortSignal.timeout(FETCH_TIMEOUT),
@@ -442,9 +442,9 @@ async function loadLocalImage(sandbox: Sandbox, target: string, maxBytes = MAX_N
 
 async function loadRemoteImage(ctx: Context, url: string, maxBytes = MAX_NATIVE_IMAGE_BYTES): Promise<{ buf: Buffer; info: ImageInfo } | undefined> {
   try {
-    const http = ctx.get('http') as Http | undefined
-    const init: RequestInit = { signal: AbortSignal.timeout(FETCH_TIMEOUT) }
-    const response = http ? await http.fetch(url, init) : await fetch(url, init)
+    const http = ctx.get('std:http') as Http | undefined
+    const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT)
+    const response = http ? await http(url, { signal: timeoutSignal }) : await fetch(url, { signal: timeoutSignal })
     if (!response.ok) return undefined
     const buf = Buffer.from(await response.arrayBuffer())
     if (!buf.length || buf.length > maxBytes) return undefined

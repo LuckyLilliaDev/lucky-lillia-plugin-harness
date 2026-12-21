@@ -124,10 +124,6 @@ export interface ToolBlock {
 
 declare module 'cordis' {
   interface Context {
-    // Shaped exactly as the core registry: give way to the SDK's own declaration once harness builds against it
-    tools: Tools
-    /** Registers a tool for the AI; needs `tools` in `inject` (optional: an older Bot without harness has no registry) */
-    tool<A>(tool: ToolDefinition<A>): () => void
     agent: Agent
   }
   interface Events {

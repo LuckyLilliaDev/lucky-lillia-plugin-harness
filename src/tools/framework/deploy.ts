@@ -66,7 +66,7 @@ const RISKY = new Set([
 ])
 const BUILTINS = new Set(builtinModules)
 /** Shared with the host, never a dependency to install */
-const SHARED = new Set(['@luckylillia-dev/plugin-sdk', '@luckylillia/plugin-sdk', 'cordis', 'cosmokit', 'schemastery', '@standard-schema/spec', '@satorijs/element', '@satorijs/protocol'])
+const SHARED = new Set(['@luckylillia-dev/plugin-sdk', '@luckylillia/plugin-sdk', 'cordis', '@cordisjs/http', '@cordisjs/timer', 'cosmokit', 'schemastery', '@standard-schema/spec', '@satorijs/element', '@satorijs/protocol'])
 const IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)(['"])([^'"\n]+)\1/g
 const SIGNALS: [string, RegExp][] = [['process.env', /\bprocess\.env\b/], ['eval()', /\beval\s*\(/], ['new Function()', /\bnew\s+Function\s*\(/]]
 const BACKUP_MARKER = '.backup.json'
@@ -117,7 +117,7 @@ async function runtimeDepFiles(dir: string, pkg: Record<string, any>): Promise<{
   const roots = Object.keys(pkg.dependencies ?? {}).filter(dep => !SHARED.has(dep))
   if (!roots.length) return { files: [], missing: [] }
   const modulesDir = path.join(dir, 'node_modules')
-  const DEV_ONLY = new Set(['typescript', 'vitest', '@types/node', '@cordisjs/plugin-timer'])
+  const DEV_ONLY = new Set(['typescript', 'vitest', '@types/node', '@cordisjs/plugin-timer', '@cordisjs/timer', '@cordisjs/http'])
   const seen = new Set<string>()
   const queue: string[] = []
   const missing: string[] = []

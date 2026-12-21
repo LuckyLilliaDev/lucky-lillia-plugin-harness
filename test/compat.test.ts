@@ -145,7 +145,7 @@ const botFile = (rel: string) => pathToFileURL(path.join(botDir, rel)).href
 const botPkg = (spec: string) => pathToFileURL(botRequire.resolve(spec)).href
 
 const { Context } = await import(botPkg('cordis'))
-const { default: Timers } = await import(botFile('src/universal/timer.ts'))
+const { default: Timers } = await import(botPkg('@cordisjs/timer'))
 const schemasteryUrl = botPkg('schemastery')
 
 const { default: PluginService, PluginTrustRequiredError } = await import(botFile('src/plugin/host/index.ts'))

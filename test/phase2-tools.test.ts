@@ -542,19 +542,13 @@ describe('web_fetch tool and helpers', () => {
     expect(text).toContain('共 2000 字符')
   })
 
-  it('prefers ctx.get("http").fetch when http service is available', async () => {
+  it('prefers ctx.get("std:http") when std:http service is available', async () => {
     const httpFetch = vi.fn(async () => new Response('from-ctx-http', {
       status: 200,
       headers: { 'content-type': 'text/plain' },
     }))
 
-    class MockHttp extends Service {
-      constructor(c: Context) {
-        super(c, 'http')
-      }
-      fetch = httpFetch
-    }
-    await ctx.plugin(MockHttp)
+    ctx.provide('std:http' as never, httpFetch as never)
 
     const res = await invoke({ url: 'https://example.com/via-http' })
     expect(res.isError).toBeFalsy()

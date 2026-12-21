@@ -270,9 +270,10 @@ describe('ToolRegistry and ToolExecutor (harness\'s own registry)', () => {
     const { ctx } = await setup()
     ctx.tool(echoTool({ name: 'root_tool' }))
 
-    const fiber = await ctx.inject(['tools'], (child) => {
+    const fiber = ctx.inject(['tools'], (child) => {
       child.tool(echoTool({ name: 'child_tool' }))
     })
+    await fiber
     expect(ctx.tools.list().map(t => t.name)).toEqual(['child_tool', 'root_tool'])
 
     await fiber.dispose()

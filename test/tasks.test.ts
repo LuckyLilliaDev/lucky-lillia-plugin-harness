@@ -72,7 +72,7 @@ describe('BackgroundTaskManager (parallel background tasks + 25% <=30-char miles
   it('emits 25%/50%/75% milestones (each <=20 chars) and delivers final result quoting original message', async () => {
     const app: TestApp = await createTestApp()
     cleanups.push(() => app.dispose())
-    await app.ctx.plugin(ToolRegistry)
+    if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
     const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
 
     app.ctx.tool({
@@ -143,7 +143,7 @@ describe('BackgroundTaskManager (parallel background tasks + 25% <=30-char miles
   it('emits time-based 25%/50%/75% milestones during a slow single-step reasoning call and supports cancellation', async () => {
     const app: TestApp = await createTestApp()
     cleanups.push(() => app.dispose())
-    await app.ctx.plugin(ToolRegistry)
+    if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
     const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { defaultPolicy: 'allow', policies: {}, outputLimit: 20_000 } })
 
     const sent: string[] = []

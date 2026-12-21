@@ -285,9 +285,9 @@ async function resolveImagePart(ctx: Context, url: string, logger: ReturnType<Co
   }
   if (!/^https?:\/\//i.test(url)) return { type: 'image', url }
   try {
-    const http = ctx.get('http') as Http | undefined
-    const init: RequestInit = { signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT) }
-    const response = http ? await http.fetch(url, init) : await fetch(url, init)
+    const http = ctx.get('std:http') as Http | undefined
+    const timeoutSignal = AbortSignal.timeout(IMAGE_FETCH_TIMEOUT)
+    const response = http ? await http(url, { signal: timeoutSignal }) : await fetch(url, { signal: timeoutSignal })
     if (!response.ok) {
       logger.warn(`failed to download user image (${response.status}): ${url}`)
       return { type: 'image', url }

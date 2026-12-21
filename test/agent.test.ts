@@ -838,6 +838,22 @@ describe('agent loop, budget and SessionManager', () => {
       expect(fake.received).toHaveLength(1)
       expect(env.sleepCalls).toEqual([])
     }
+
+    // Never leaks relay baseUrl or raw IP:port in chat error replies
+    const leakFake = createFakeAi([
+      errorStep(makeAiError('network', 'cannot reach Gemini2 at http://47.100.126.233:16655: ECONNRESET')),
+      errorStep(makeAiError('network', 'cannot reach Gemini2 at http://47.100.126.233:16655: ECONNRESET')),
+      errorStep(makeAiError('network', 'cannot reach Gemini2 at http://47.100.126.233:16655: ECONNRESET')),
+    ])
+    const leakManager = env.makeManager(leakFake.ai)
+    const leakSession = leakManager.open('qq:100/private:noleak', env.binding)
+    const leakOutcome = await leakManager.submit(leakSession, 'try')
+    if (leakOutcome === 'queued') throw new Error('unexpected queued')
+    expect(leakOutcome.reason).toBe('error')
+    expect(leakOutcome.text).toContain('连不上 AI：cannot reach Gemini2: ECONNRESET')
+    expect(leakOutcome.text).not.toContain('47.100.126.233')
+    expect(leakOutcome.text).not.toContain('16655')
+    expect(leakOutcome.text).not.toContain('http://')
   })
 
   it('enforces SessionManager maxConcurrent and invokes onWait for queued sessions', async () => {

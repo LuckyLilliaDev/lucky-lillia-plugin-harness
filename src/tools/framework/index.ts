@@ -127,7 +127,7 @@ export function registerFrameworkTools(ctx: Context, paths: DeployPaths) {
     async preview({ name }, { session, call }) {
       assertHarnessSession(session)
       const plan = await planDeploy(plugins(), paths, name)
-      approved.set(call, plan)
+      if (call) approved.set(call, plan)
       return approvalText(plan)
     },
     async execute({ name }, { session, call }) {
@@ -135,7 +135,7 @@ export function registerFrameworkTools(ctx: Context, paths: DeployPaths) {
       try {
         const api = plugins()
         const plan = await planDeploy(api, paths, name)
-        const shown = approved.get(call)
+        const shown = call ? approved.get(call) : undefined
         if (shown && shown.fingerprint !== plan.fingerprint) return fail('审批之后文件又变了，这次没有部署；请重新调用 plugin_deploy')
         const outcome = await deploy(api, paths, plan)
         return { content: outcome.text, isError: !outcome.ok, details: outcome.details }

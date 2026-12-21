@@ -64,8 +64,16 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+/** Never expose private relay baseUrl, raw IP:port, or http(s) URLs in user-facing chat error replies */
+export function redactErrorUrls(text: string): string {
+  return text
+    .replace(/\s+at\s+https?:\/\/[^\s)'"，。]*[^\s:)'"，。]/gi, '')
+    .replace(/https?:\/\/[^\s)'"，。]*[^\s:)'"，。]/gi, '[已隐藏地址]')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '[已隐藏地址]')
+}
+
 function aiErrorText(error: unknown): string {
-  if (!isAiError(error)) return error instanceof Error ? error.message : String(error)
+  if (!isAiError(error)) return redactErrorUrls(error instanceof Error ? error.message : String(error))
   const kinds: Record<string, string> = {
     config: 'AI 没有配置好',
     auth: 'AI 的 key 不对或没有权限',
@@ -77,7 +85,7 @@ function aiErrorText(error: unknown): string {
     timeout: 'AI 响应超时',
     response: 'AI 的回答读不懂',
   }
-  return `${kinds[error.kind] ?? 'AI 出错'}：${error.message}`
+  return `${kinds[error.kind] ?? 'AI 出错'}：${redactErrorUrls(error.message)}`
 }
 
 function effectiveSettings(session: AgentSession, base: LoopSettings): LoopSettings {

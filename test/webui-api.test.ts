@@ -120,7 +120,7 @@ async function setupApiEnv(options: { script?: ScriptStep[]; owners?: string[]; 
   const dailyBudgetLimit = options.dailyBudget ?? 500_000
   const daily = new DailyBudget(path.join(dir, 'daily-budget.json'), () => dailyBudgetLimit)
 
-  await app.ctx.plugin(ToolRegistry)
+  if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
   const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { policies: {}, outputLimit: 30_000 } })
   const ai = createScriptedAi(options.script ?? [])
   const manager = new SessionManager({

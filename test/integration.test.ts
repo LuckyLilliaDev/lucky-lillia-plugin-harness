@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Schema, type Context, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
+import { Context, Schema, type LogQuery, type LogRecord, type Logs } from '@luckylillia-dev/plugin-sdk'
 import { createTestApp, type TestApp, type TestBot } from '@luckylillia-dev/plugin-sdk/testing'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { AiProvider, ChatMessage, ChatOptions, ChatResult, StreamChunk, ToolCall } from '../src/ai.js'
@@ -284,11 +284,24 @@ interface IntegrationEnv {
   logRecords: LogRecord[]
 }
 
+async function unloadComponent(ctx: any, component: any) {
+  await Promise.all([...(ctx.registry.get(component)?.fibers ?? [])].map((fiber: any) => fiber.dispose()))
+}
+
+async function stripDefaultTools(app: TestApp) {
+  const key = app.ctx[Context.isolate].tools
+  const impl = key ? app.ctx.reflect.store[key] : undefined
+  if (impl?.ctx?.fiber) {
+    await impl.ctx.fiber.dispose()
+  }
+}
+
 async function setupIntegration(
   steps: ScriptStep[],
   config?: Partial<harness.Config>,
 ): Promise<IntegrationEnv> {
   const app = await createTestApp()
+  await stripDefaultTools(app)
   app.commands.owners = ['owner1']
 
   const rawRoot = await mkdtemp(path.join(os.tmpdir(), 'harness-e2e-plugins-'))
@@ -316,7 +329,7 @@ async function setupIntegration(
 
   cleanups.push(async () => {
     try {
-      await app.ctx.registry.delete(harness)
+      await unloadComponent(app.ctx, harness)
     } catch {}
     await app.dispose().catch(() => {})
     await rm(pluginRoot, { recursive: true, force: true })
@@ -1434,6 +1447,7 @@ describe('ctx.tools: the Bot core\'s registry when it has one, harness\'s own ot
   /** `core`: a newer Bot, whose builtin:tools entry is listed from the start; its service is plugged by each test */
   async function boot(core: boolean, steps: ScriptStep[] = []) {
     const app = await createTestApp()
+    await stripDefaultTools(app)
     app.commands.owners = ['owner1']
     const pluginRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), 'harness-registry-')))
     const logRecords: LogRecord[] = []
@@ -1533,8 +1547,10 @@ describe('ctx.tools: the Bot core\'s registry when it has one, harness\'s own ot
 
   it('takes harness\'s tools out of the core registry when harness goes, and puts them back when it reloads or the registry restarts', async () => {
     const env = await boot(true)
-    const core = await env.app.ctx.plugin(FakeCoreTools)
-    const first = await env.app.ctx.plugin(harness)
+    const core = env.app.ctx.use(FakeCoreTools)
+    await core
+    const first = env.app.ctx.use(harness)
+    await first
     await waitFor(() => env.names().includes('logs_read'), 5_000)
     const all = env.names()
     expect(all.length).toBeGreaterThan(30)
@@ -1560,7 +1576,8 @@ describe('ctx.tools: the Bot core\'s registry when it has one, harness\'s own ot
     const env = await boot(false)
     expect(env.provided()).toBe(false)
 
-    const first = await env.app.ctx.plugin(harness)
+    const first = env.app.ctx.use(harness)
+    await first
     await waitFor(() => env.names().includes('logs_read') && env.names().includes('ext_lookup'), 5_000)
     expect(env.registry() instanceof ToolRegistry).toBe(true)
     const all = env.names()
@@ -1570,7 +1587,8 @@ describe('ctx.tools: the Bot core\'s registry when it has one, harness\'s own ot
     expect(env.provided()).toBe(false)
 
     // Nothing of it is left: a registry, ctx.tool() included, can come up in its place
-    const core = await env.app.ctx.plugin(FakeCoreTools)
+    const core = env.app.ctx.use(FakeCoreTools)
+    await core
     await waitFor(() => env.names().includes('ext_lookup'), 5_000)
     expect(env.names()).toEqual(['ext_danger', 'ext_lookup'])
     await core.dispose()

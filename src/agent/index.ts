@@ -1,7 +1,7 @@
 import { Context, Service } from '@luckylillia-dev/plugin-sdk'
 import type { ChatPart } from '../ai.js'
 import type { Agent, AgentSessionInfo } from '../types.js'
-import { runTurn, type LoopDeps, type TurnOutcome } from './loop.js'
+import { redactErrorUrls, runTurn, type LoopDeps, type TurnOutcome } from './loop.js'
 import { AgentSession, type ChatBinding, type ReplyRef } from './session.js'
 import { repairEvents, type SessionStore } from './store.js'
 
@@ -125,7 +125,7 @@ export class SessionManager {
         }
       } catch (error) {
         session.log({ type: 'turn/end', reason: 'error' })
-        return { reason: 'error', text: `出错了：${error instanceof Error ? error.message : String(error)}`, steps: session.turn?.step ?? 0, tokens: session.turn?.tokens ?? 0 } satisfies TurnOutcome
+        return { reason: 'error', text: `出错了：${redactErrorUrls(error instanceof Error ? error.message : String(error))}`, steps: session.turn?.step ?? 0, tokens: session.turn?.tokens ?? 0 } satisfies TurnOutcome
       } finally {
         session.turn = undefined
       }

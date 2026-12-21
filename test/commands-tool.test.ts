@@ -47,7 +47,7 @@ async function setup(options: { withBot?: boolean; owners?: string[]; chat?: str
   const settings: { current: ToolSettings } = {
     current: { policies: {}, outputLimit: 20_000 },
   }
-  await app.ctx.plugin(ToolRegistry)
+  if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
   registerCommandTools(app.ctx)
 
   app.ctx.command('greet <who:string>', '打招呼')

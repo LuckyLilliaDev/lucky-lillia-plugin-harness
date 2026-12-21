@@ -655,7 +655,7 @@ describe('chat/index (registerChat)', () => {
     }
     app.ctx.provide('plugins', mockPlugins)
 
-    await app.ctx.plugin(ToolRegistry)
+    if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
     const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), { current: { policies: {}, outputLimit: 50_000 } })
 
     const manager = new SessionManager({
@@ -737,7 +737,7 @@ describe('chat/index (registerChat)', () => {
       { text: '看到了状态面板截图' },
       { text: '看到了纯图片' },
     ])
-    vi.spyOn(env.app.ctx.http, 'fetch').mockResolvedValueOnce(
+    env.app.ctx.on('http/fetch', async () =>
       new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } }),
     )
 
@@ -1375,7 +1375,7 @@ describe('chat/media (Markdown rich text + image replies)', () => {
       sendMessage: vi.fn(async () => []),
     } as unknown as Bot
 
-    vi.spyOn(app.ctx.http, 'fetch').mockResolvedValueOnce(
+    app.ctx.on('http/fetch', async () =>
       new Response('', { status: 200 }),
     )
 
@@ -1467,7 +1467,7 @@ describe('chat/media (Markdown rich text + image replies)', () => {
     app.ctx.provide('puppeteer' as never, {
       renderHtml: vi.fn(async () => ({ buffer: png, width: 200, height: 120 })),
     })
-    vi.spyOn(app.ctx.http, 'fetch').mockResolvedValueOnce(new Response('', { status: 200 }))
+    app.ctx.on('http/fetch', async () => new Response('', { status: 200 }))
 
     const outboxWithPup = new Outbox({ bot: qqBot, channelId: 'g1', messageId: 'msg-43' }, 0, undefined, { ctx: app.ctx })
     await outboxWithPup.send('流程图如下：\n![流程图](' + svgDataUrl + ')')

@@ -191,15 +191,14 @@ export function registerWebTools(ctx: Context) {
       signal.addEventListener('abort', onAbort, { once: true })
 
       try {
-        const http = ctx.get('http') as Http | undefined
-        const init: RequestInit = {
-          headers: {
-            Accept: 'text/html, application/json, text/plain;q=0.9',
-            'User-Agent': USER_AGENT,
-          },
-          signal: controller.signal,
+        const http = ctx.get('std:http') as Http | undefined
+        const headers = {
+          Accept: 'text/html, application/json, text/plain;q=0.9',
+          'User-Agent': USER_AGENT,
         }
-        const response = http ? await http.fetch(parsed.href, init) : await fetch(parsed.href, init)
+        const response = http
+          ? await http(parsed.href, { headers, signal: controller.signal })
+          : await fetch(parsed.href, { headers, signal: controller.signal })
         const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
         const mime = contentType.split(';')[0].trim()
         if (isBinaryContentType(mime)) {

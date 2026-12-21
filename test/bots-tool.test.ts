@@ -30,7 +30,7 @@ async function setupBotToolsEnv(options: {
   app.commands.owners = options.owners ?? ['qq:owner1']
 
   const bot: TestBot = app.bot({ platform: 'qq', selfId: 'bot1' })
-  await app.ctx.plugin(ToolRegistry)
+  if (!app.ctx.get('tools', false)) await app.ctx.plugin(ToolRegistry)
   const tools = new ToolExecutor(app.ctx, () => app.ctx.get('tools'), {
     current: {
       defaultPolicy: options.defaultPolicy ?? 'allow',

@@ -1,4 +1,4 @@
-import { Context, h, Schema, type Bot, type NeutralResource } from '@luckylillia-dev/plugin-sdk'
+import { Context, h, Schema, type Bot, type NeutralResource, type ToolSession } from '@luckylillia-dev/plugin-sdk'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { AgentSession } from '../../agent/session.js'
@@ -7,7 +7,6 @@ import { loadImageTarget } from '../../chat/media.js'
 import { Owners } from '../../chat/owners.js'
 import { assertHarnessSession } from '../../tools-service/guard.js'
 import { errorText, fail } from '../../tools-service/index.js'
-import type { AgentSession as PublicAgentSession } from '../../types.js'
 import { parseChatKey } from '../commands/index.js'
 import { resolvePath, type Sandbox } from '../files/paths.js'
 
@@ -76,7 +75,7 @@ function listBotSids(ctx: Context): string {
   return sids.length ? sids.join('、') : '（当前无已注册机器人）'
 }
 
-export function resolveSessionBot(ctx: Context, session: PublicAgentSession, botSid?: string): Bot | string {
+export function resolveSessionBot(ctx: Context, session: ToolSession, botSid?: string): Bot | string {
   const explicit = botSid?.trim()
   if (explicit) {
     const found = ctx.bots.get(explicit)
@@ -96,7 +95,7 @@ export function resolveSessionBot(ctx: Context, session: PublicAgentSession, bot
   return `无法确定目标机器人，请指定 bot 参数。当前可用：${listBotSids(ctx)}`
 }
 
-export function resolveSessionGuildId(session: PublicAgentSession, guildId?: string): string | undefined {
+export function resolveSessionGuildId(session: ToolSession, guildId?: string): string | undefined {
   const explicit = guildId?.trim()
   if (explicit) return explicit
   if (session instanceof AgentSession) {
@@ -107,7 +106,7 @@ export function resolveSessionGuildId(session: PublicAgentSession, guildId?: str
   return undefined
 }
 
-export function resolveSessionChannelId(session: PublicAgentSession, channelId?: string): string | undefined {
+export function resolveSessionChannelId(session: ToolSession, channelId?: string): string | undefined {
   const explicit = channelId?.trim()
   if (explicit) return explicit
   if (session instanceof AgentSession && session.origin?.channelId) return session.origin.channelId
@@ -117,7 +116,7 @@ export function resolveSessionChannelId(session: PublicAgentSession, channelId?:
 /** True only when the call targets the current non-owner group sender under an active muteMeaningless rule */
 export function isAutoMuteSelfCall(
   args: { bot?: string; guildId?: string; userId: string; durationSeconds?: number },
-  session: PublicAgentSession,
+  session: ToolSession,
   autoMute?: () => AutoMuteSetting,
 ): boolean {
   const cfg = autoMute?.()

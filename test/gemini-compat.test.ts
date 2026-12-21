@@ -143,7 +143,7 @@ describe('Harness x Gemini native API end-to-end', () => {
     })
     await vi.waitFor(() => expect(app.ctx.get('ai')).toBeTruthy())
 
-    const registry = new ToolRegistry(app.ctx)
+    const registry = app.ctx.get('tools') ?? new ToolRegistry(app.ctx)
     const tools = new ToolExecutor(app.ctx, () => registry, { current: { policies: {}, outputLimit: 10_000 } })
     registry.register({
       name: 'zero_arg_list',

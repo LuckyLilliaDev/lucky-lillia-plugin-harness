@@ -277,7 +277,7 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
         const child = new AgentSession(session.chat, session.workspace, resolved.label, childBinding, {
           isGroup: session.isGroup,
           isSubagent: true,
-          onProgress: text => progress(`[${resolved.label}] ${text}`),
+          onProgress: text => progress?.(`[${resolved.label}] ${text}`),
         })
         child.origin = session.origin ? { ...session.origin } : undefined
         child.modelOverride = {
@@ -306,7 +306,7 @@ export function registerChatTools(ctx: Context, deps: ChatToolsDeps = {}) {
           },
         }
 
-        progress(`子代理 ${resolved.label} 开始执行`)
+        progress?.(`子代理 ${resolved.label} 开始执行`)
         try {
           const outcome = await runTurn(child, subDeps)
           session.usage.input += child.usage.input
