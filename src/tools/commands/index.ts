@@ -5,8 +5,8 @@ import { assertHarnessSession } from '../../tools-service/guard.js'
 import { fail } from '../../tools-service/index.js'
 import type { ToolResult } from '../../types.js'
 
-/** Harness's own chat commands, excluded from run_command to prevent recursive self-invocation. */
-export const HARNESS_COMMANDS = new Set(['new', 'stop', 'status', 'y', 'n', 'y!', 'rollback', 'compact', 'note', 'model'])
+/** Harness registers zero chat commands; kept empty for backwards-compatible exports. */
+export const HARNESS_COMMANDS = new Set<string>()
 
 /** Tagged on virtual sessions so harness listeners can ignore synthetic command runs if next() is called. */
 export const VIRTUAL_SESSION = Symbol('harness.virtual-session')

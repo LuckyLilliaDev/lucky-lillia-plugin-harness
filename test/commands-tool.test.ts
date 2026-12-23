@@ -117,7 +117,7 @@ describe('pickOwnerId', () => {
 })
 
 describe('run_command tool', () => {
-  it('lists available commands excluding harness commands without triggering approval', async () => {
+  it('lists available commands without triggering approval', async () => {
     const { tools, session, approve } = await setup()
     const result = await tools.execute(session, makeCall({ command: '' }), new AbortController().signal)
 
@@ -130,8 +130,9 @@ describe('run_command tool', () => {
     expect(text).toContain('secret_op [msg:text]')
     expect(text).toContain('[owner]')
     expect(text).toContain('show_img')
-    expect(text).not.toContain('status')
-    expect(HARNESS_COMMANDS.has('status')).toBe(true)
+    // Harness registers zero commands, so third-party `status` commands are no longer blocked
+    expect(text).toContain('status')
+    expect(HARNESS_COMMANDS.size).toBe(0)
   })
 
   it('requires approval, executes public command, captures reply, and never sends to TestBot', async () => {
@@ -190,16 +191,8 @@ describe('run_command tool', () => {
     expect(bot.sent).toEqual([])
   })
 
-  it('rejects harness own commands and unknown commands with isError', async () => {
+  it('rejects unknown commands with isError', async () => {
     const { tools, session } = await setup()
-
-    const statusRes = await tools.execute(session, makeCall({ command: 'status' }), new AbortController().signal)
-    expect(statusRes.isError).toBe(true)
-    expect(statusRes.content).toContain('Harness')
-
-    const newRes = await tools.execute(session, makeCall({ command: '/new' }), new AbortController().signal)
-    expect(newRes.isError).toBe(true)
-    expect(newRes.content).toContain('Harness')
 
     const unknownRes = await tools.execute(session, makeCall({ command: 'does_not_exist' }), new AbortController().signal)
     expect(unknownRes.isError).toBe(true)

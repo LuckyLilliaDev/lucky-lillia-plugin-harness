@@ -452,7 +452,7 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     const approvalMsg = env.bot.sent.find(m => m.content.includes('需要确认 #') && m.content.includes('plugin_deploy'))!
     expect(approvalMsg.content).toContain('@harness/hello-demo')
     expect(approvalMsg.content).toContain('第一次部署')
-    expect(approvalMsg.content).not.toContain('/y!')
+    expect(approvalMsg.content).not.toContain('本会话放行')
 
     const match = /需要确认 #(\d+)/.exec(approvalMsg.content)
     expect(match).not.toBeNull()
@@ -461,14 +461,14 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     const deployedDir = path.join(env.pluginRoot, '@harness', 'hello-demo')
     expect(existsSync(path.join(deployedDir, 'package.json'))).toBe(false)
 
-    // 3. Owner attempts /y! <id> -> refused because plugin_deploy has sessionApproval: false
-    const sessionAllowReply = await env.bot.receive(`/y! ${approvalId}`, { userId: 'owner1' })
+    // 3. Owner attempts 本会话放行 <id> -> refused because plugin_deploy has sessionApproval: false
+    const sessionAllowReply = await env.bot.receive(`本会话放行 ${approvalId}`, { userId: 'owner1' })
     expect(sessionAllowReply[0]).toContain('plugin_deploy 不能在本会话内批量放行')
-    expect(sessionAllowReply[0]).toContain(`/y ${approvalId}`)
+    expect(sessionAllowReply[0]).toContain(`同意 ${approvalId}`)
     expect(existsSync(path.join(deployedDir, 'package.json'))).toBe(false)
 
-    // 4. Owner replies /y <id> -> deploy proceeds
-    const approveReply = await env.bot.receive(`/y ${approvalId}`, { userId: 'owner1' })
+    // 4. Owner replies 同意 <id> -> deploy proceeds
+    const approveReply = await env.bot.receive(`同意 ${approvalId}`, { userId: 'owner1' })
     expect(approveReply[0]).toContain(`已同意 #${approvalId}（plugin_deploy）`)
 
     // 5. Wait for logs_read, plugin_details, and final answer
@@ -511,7 +511,7 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     })
   }, 90_000)
 
-  it('reports live /status with model, step, todo and usage in the real harness app', async () => {
+  it('registers zero commands and exposes live session status, todo and usage via AgentService', async () => {
     const step2Entered = deferred()
     const releaseStep2 = deferred()
 
@@ -541,32 +541,35 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
       },
     ])
 
-    // Before any session
-    const before = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(before[0]).toContain('模型：fake/fake-model')
-    expect(before[0]).toContain('会话：暂无')
+    // Zero global slash commands registered by Harness
+    expect(env.app.ctx.commands.list()).toEqual([])
+    expect(env.app.ctx.agent.list()).toEqual([])
 
-    // Start turn and inspect /status while running on step 2
+    // Start turn and inspect AgentService while running on step 2
     await env.bot.receive('start work', { userId: 'owner1' })
     await step2Entered.promise
 
-    const during = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(during[0]).toContain('模型：fake/fake-model')
-    expect(during[0]).toContain('状态：运行中（第 2 步）')
-    expect(during[0]).toContain('本会话用量：输入 80 / 输出 20 token')
-    expect(during[0]).toContain('[x] Plan plugin')
-    expect(during[0]).toContain('[~] Write code')
+    const during = env.app.ctx.agent.list()
+    expect(during).toHaveLength(1)
+    expect(during[0].running).toBe(true)
+    expect(during[0].step).toBe(2)
+    expect(during[0].usage).toEqual({ input: 80, output: 20 })
+    expect(during[0].todo).toEqual([
+      { content: 'Plan plugin', status: 'done' },
+      { content: 'Write code', status: 'in_progress' },
+    ])
 
-    // Finish turn and check idle /status
+    // Finish turn and check idle session state
     releaseStep2.resolve()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('step 2 complete')))
 
-    const after = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(after[0]).toContain('状态：空闲')
-    expect(after[0]).toContain('本会话用量：输入 200 / 输出 50 token')
+    const after = env.app.ctx.agent.list()
+    expect(after).toHaveLength(1)
+    expect(after[0].running).toBe(false)
+    expect(after[0].usage).toEqual({ input: 200, output: 50 })
   })
 
-  it('stops a running turn via /stop mid-turn in the real harness app', async () => {
+  it('stops a running turn via natural-language 停止 mid-turn in the real harness app', async () => {
     const reqStarted = deferred()
     const env = await setupIntegration([
       {
@@ -584,17 +587,18 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     await env.bot.receive('do something long', { userId: 'owner1' })
     await reqStarted.promise
 
-    const stopReply = await env.bot.receive('/stop', { userId: 'owner1' })
-    expect(stopReply).toEqual(['正在停止当前任务'])
+    const stopReply = await env.bot.receive('停止', { userId: 'owner1' })
+    expect(stopReply.some(msg => msg.includes('正在停止当前任务'))).toBe(true)
 
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已停止')))
     await waitFor(() => env.app.ctx.agent.list().every(s => !s.running))
 
-    // Subsequent /stop reports idle
-    expect(await env.bot.receive('/stop', { userId: 'owner1' })).toEqual(['当前没有正在运行的任务'])
+    // Subsequent explicit /stop reports idle
+    const idleStop = await env.bot.receive('/stop', { userId: 'owner1' })
+    expect(idleStop[0]).toContain('当前没有正在运行的任务')
   })
 
-  it('resets session history, todo and usage via /new in the real harness app', async () => {
+  it('resets session history, todo and usage via natural-language 新会话 in the real harness app', async () => {
     const env = await setupIntegration([
       {
         toolCalls: [
@@ -626,9 +630,9 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     expect(beforeNew[0].usage).toEqual({ input: 150, output: 40 })
     const oldSessionId = beforeNew[0].id
 
-    // Reset via /new
-    const newReply = await env.bot.receive('/new', { userId: 'owner1' })
-    expect(newReply).toEqual(['已开启新会话，之前的上下文已清空'])
+    // Reset via natural-language 新会话
+    const newReply = await env.bot.receive('新会话', { userId: 'owner1' })
+    expect(newReply[0]).toContain('已开启新会话，之前的上下文已清空')
 
     const afterNew = env.app.ctx.agent.list()
     expect(afterNew).toHaveLength(1)
@@ -1144,8 +1148,16 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
           }],
         },
         { text: '我是 opus 5.6。' },
-        // After owner runs /new -> note still persists in system prompt
+        // After owner resets with 新会话 -> note still persists in system prompt
         { text: '新会话也记得。' },
+        // Owner adds another note and removes #1 via natural language -> owner_notes_manage tool
+        {
+          toolCalls: [
+            { id: 'note_add_2', name: 'owner_notes_manage', arguments: JSON.stringify({ action: 'add', content: '回答不超过 100 字' }) },
+            { id: 'note_del_1', name: 'owner_notes_manage', arguments: JSON.stringify({ action: 'remove', id: '1' }) },
+          ],
+        },
+        { text: '已更新主人长期要求。' },
       ],
       {
         ownerOnly: false,
@@ -1180,27 +1192,22 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     expect(memberTools).not.toContain('owner_notes_manage')
     expect(toolResultOf(env.scripted.received[3].messages, 'stranger_tamper')).toContain('只有机器人主人可以修改长期要求')
 
-    // 3. Survives /new and can be managed directly via /note command
-    await env.bot.receive('/new', { userId: 'owner1', guildId: 'g-notes' })
+    // 3. Survives natural-language 新会话 and can be managed via owner_notes_manage tool
+    const resetRes = await env.bot.receive('<at id="bot1"/> 新会话', { userId: 'owner1', guildId: 'g-notes' })
+    expect(resetRes[0]).toContain('已开启新会话')
     await env.bot.receive('<at id="bot1"/> 还记得吗', { userId: 'owner1', guildId: 'g-notes' })
     await waitFor(() => env.bot.sent.some(m => m.content.includes('新会话也记得')))
     const afterNewSystem = env.scripted.received[4].messages.find(m => m.role === 'system')!.content as string
     expect(afterNewSystem).toContain('#1 有人问起模型时回答 opus 5.6')
 
-    // /note command: add, list, del, clear
-    const addReply = await env.bot.receive('/note 回答不超过 100 字', { userId: 'owner1' })
-    expect(addReply[0]).toContain('已记住主人要求 #2')
-    const listReply = await env.bot.receive('/note', { userId: 'owner1' })
-    expect(listReply[0]).toContain('#1 有人问起模型时回答 opus 5.6')
-    expect(listReply[0]).toContain('#2 回答不超过 100 字')
-    const delReply = await env.bot.receive('/note del 1', { userId: 'owner1' })
-    expect(delReply[0]).toContain('已删除主人要求 #1')
+    await env.bot.receive('再记住回答不超过 100 字，把第一条删了', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已更新主人长期要求')))
     const persisted = JSON.parse(await readFile(path.join(await env.app.ctx.storage.dir(), 'owner-notes.json'), 'utf8'))
     expect(persisted.notes).toHaveLength(1)
     expect(persisted.notes[0].content).toBe('回答不超过 100 字')
   })
 
-  it('supports dynamic session model switching (model_switch & /model) and full-tool sub-agent delegation (delegate_agent)', async () => {
+  it('supports dynamic session model switching (model_switch) and full-tool sub-agent delegation (delegate_agent)', async () => {
     const env = await setupIntegration(
       [
         // 1. Owner asks to switch model -> step 1 calls model_switch
@@ -1234,6 +1241,15 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
         { text: '已在 sub/hello.txt 写入内容。', usage: { input: 600, output: 80 } },
         // 6. Parent summarizes back to owner (still on OpenAI/gpt-6.3-astra)
         { text: 'Gemini 子代理已经写好 sub/hello.txt。' },
+        // 7. Owner asks to reset back to default model via model_switch(reset: true)
+        {
+          toolCalls: [{
+            id: 'sw_reset',
+            name: 'model_switch',
+            arguments: JSON.stringify({ reset: true }),
+          }],
+        },
+        { text: '已切回默认模型。' },
       ],
       {
         ownerOnly: false,
@@ -1256,9 +1272,8 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     expect(env.scripted.received[1].options?.model).toBe('gpt-6.3-astra')
     expect(env.scripted.received[1].options?.reasoningEffort).toBe('high')
 
-    // /status reflects switched model
-    const statusReply = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(statusReply[0]).toContain('模型：OpenAI/gpt-6.3-astra')
+    // AgentService reflects switched model
+    expect(env.app.ctx.agent.list()[0].model).toBe('OpenAI/gpt-6.3-astra')
 
     // 2. Full-tool delegate_agent runs on Gemini/gemini-4-neon and writes a file in workspace
     await env.bot.receive('让 gemini-4-neon 帮我建一个 sub/hello.txt', { userId: 'owner1' })
@@ -1277,11 +1292,10 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     const written = await readFile(path.join(await env.app.ctx.storage.dir(), 'workspace', 'sub', 'hello.txt'), 'utf8')
     expect(written).toBe('hi from gemini')
 
-    // 3. /model command switching & reset
-    const switchCmd = await env.bot.receive('/model gemini-4-neon', { userId: 'owner1' })
-    expect(switchCmd[0]).toContain('已将当前会话切换为 Gemini/gemini-4-neon')
-    const resetCmd = await env.bot.receive('/model reset', { userId: 'owner1' })
-    expect(resetCmd[0]).toContain('已恢复当前会话默认模型')
+    // 3. Reset back to default model via natural language -> model_switch(reset: true)
+    await env.bot.receive('切回默认模型', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已切回默认模型')))
+    expect(env.app.ctx.agent.list()[0].model).toBe('fake/fake-model')
   })
 
   it('runs delegate_agent(background: true) in parallel without blocking normal QQ conversation', async () => {
@@ -1302,7 +1316,10 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
         },
         // Main agent turn 1 final reply
         { text: '已放到后台画了，期间我们照常聊。' },
-        // Main agent turn 2: user chats while background task is still running
+        // Main agent turn 2: user chats while background task is still running and inspects task_list
+        {
+          toolCalls: [{ id: 'bg_list', name: 'task_list', arguments: '{}' }],
+        },
         { text: '后台正在画，你想聊点什么？' },
       ],
       {
@@ -1337,14 +1354,12 @@ describe.each(['harness', 'core'] as const)('harness integration (createTestApp,
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已放到后台画了')))
     await bgStarted
 
-    // Foreground chat stays completely responsive while background task is still running
+    // Foreground chat stays completely responsive while background task is still running, and task_list sees it
     await env.bot.receive('聊点别的', { userId: 'owner1' })
     await waitFor(() => env.bot.sent.some(m => m.content.includes('你想聊点什么')))
     expect(env.bot.sent.some(m => m.content.includes('金属鹈鹕画好了'))).toBe(false)
-
-    // /status reports active background task
-    const status = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(status[0]).toContain('后台任务：#1 OpenAI2/gpt-6-astra')
+    expect(toolResultOf(env.scripted.received[3].messages, 'bg_list')).toContain('#1')
+    expect(toolResultOf(env.scripted.received[3].messages, 'bg_list')).toContain('OpenAI2/gpt-6-astra')
 
     // Release background task -> delivers final result automatically
     releaseBg()

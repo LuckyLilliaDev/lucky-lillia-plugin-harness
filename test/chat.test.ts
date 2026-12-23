@@ -433,16 +433,16 @@ describe('ApprovalGate', () => {
     expect(sent[0]).toContain('#1')
     expect(sent[0]).toContain('plugin_enable')
     expect(sent[0]).toContain('Enable demo plugin')
-    expect(sent[0]).toContain('/y 1')
-    expect(sent[0]).toContain('/n 1')
-    expect(sent[0]).toContain('/y! 1')
+    expect(sent[0]).toContain('同意 1')
+    expect(sent[0]).toContain('拒绝 1')
+    expect(sent[0]).toContain('本会话放行 1')
 
     expect(sent[1]).toContain('#2')
     expect(sent[1]).toContain('plugin_deploy')
     expect(sent[1]).toContain('Deploy @harness/demo')
-    expect(sent[1]).toContain('/y 2')
-    expect(sent[1]).toContain('/n 2')
-    expect(sent[1]).not.toContain('/y!')
+    expect(sent[1]).toContain('同意 2')
+    expect(sent[1]).toContain('拒绝 2')
+    expect(sent[1]).not.toContain('本会话放行')
 
     gate.dispose()
     await Promise.all([p1, p2])
@@ -510,7 +510,7 @@ describe('ApprovalGate', () => {
     }), async () => {})
     const refused = gate.decide('chat:1', '2', 'allow-session', 'owner1')
     expect(refused).toContain('plugin_deploy 不能在本会话内批量放行')
-    expect(refused).toContain('/y 2')
+    expect(refused).toContain('同意 2')
     expect(session.allowed.has('plugin_deploy')).toBe(false)
     // Still pending so /y works
     expect(gate.pendingOf('chat:1')).toEqual([{ id: '2', chat: 'chat:1', tool: 'plugin_deploy' }])
@@ -804,7 +804,7 @@ describe('chat/index (registerChat)', () => {
     expect(env.scripted.received).toHaveLength(1)
   })
 
-  it('supports /new, /status (model, step, todo, usage), /stop, and /rollback commands', async () => {
+  it('registers zero slash commands and supports natural-language new-session and stop controls for owners', async () => {
     const stepStarted = deferred()
     const releaseStep = deferred()
     const env = await setupChatEnv([
@@ -816,7 +816,13 @@ describe('chat/index (registerChat)', () => {
         text: 'finished task',
         usage: { input: 200, output: 50 },
       },
+      {
+        text: 'idle stop passed to ai',
+      },
     ])
+
+    // Zero global slash commands registered
+    expect(env.app.ctx.commands.list()).toEqual([])
 
     env.app.ctx.tool({
       name: 'hold_task',
@@ -844,21 +850,16 @@ describe('chat/index (registerChat)', () => {
       },
     })
 
-    // Non-owner cannot use owner commands
-    const denied = await env.bot.receive('/status', { userId: 'stranger' })
-    expect(denied[0]).toContain('没有权限')
+    // Non-owner cannot trigger owner-only out-of-band controls
+    expect(await env.bot.receive('新会话', { userId: 'stranger' })).toEqual([])
 
-    // /status before any session
-    const initialStatus = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(initialStatus[0]).toContain('模型：fake/fake-model')
-    expect(initialStatus[0]).toContain('会话：暂无')
-    expect(initialStatus[0]).toContain('今日用量：0 / 100000 token')
+    // Explicit /stop when idle replies cleanly
+    const idleSlashStop = await env.bot.receive('/stop', { userId: 'owner1' })
+    expect(idleSlashStop[0]).toContain('当前没有正在运行的任务')
 
-    // /stop when idle
-    expect(await env.bot.receive('/stop', { userId: 'owner1' })).toEqual(['当前没有正在运行的任务'])
-
-    // /new creates first session
-    expect(await env.bot.receive('/new', { userId: 'owner1' })).toEqual(['已开启新会话'])
+    // Natural "新会话" creates first session out-of-band
+    const created = await env.bot.receive('新会话', { userId: 'owner1' })
+    expect(created[0]).toContain('已开启新会话')
     const firstId = env.manager.of('test:bot/private:owner1')?.id
     expect(firstId).toBeTruthy()
 
@@ -866,63 +867,33 @@ describe('chat/index (registerChat)', () => {
     await env.bot.receive('build it', { userId: 'owner1' })
     await stepStarted.promise
 
-    // /status while running shows step, progress, usage and todo list
-    const runningStatus = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(runningStatus[0]).toContain('模型：fake/fake-model')
-    expect(runningStatus[0]).toContain('状态：运行中（第 1 步，working hard）')
-    expect(runningStatus[0]).toContain('本会话用量：输入 120 / 输出 30 token')
-    expect(runningStatus[0]).toContain('今日用量：150 / 100000 token')
-    expect(runningStatus[0]).toContain('[x] Create files')
-    expect(runningStatus[0]).toContain('[~] Run tests')
-    expect(runningStatus[0]).toContain('[ ] Deploy')
+    // Verify live session state directly
+    const live = env.manager.of('test:bot/private:owner1')!
+    expect(live.turn?.step).toBe(1)
+    expect(live.turn?.status).toBe('working hard')
+    expect(live.usage).toEqual({ input: 120, output: 30 })
+    expect(live.todo).toHaveLength(3)
 
     // Release and wait for completion
     releaseStep.resolve()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('finished task')))
     await env.manager.idle()
+    expect(live.usage).toEqual({ input: 320, output: 80 })
 
-    // /status when idle shows accumulated usage
-    const idleStatus = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(idleStatus[0]).toContain('状态：空闲')
-    expect(idleStatus[0]).toContain('本会话用量：输入 320 / 输出 80 token')
+    // Natural "停止" when idle is NOT swallowed and goes to the AI normally
+    await env.bot.receive('停止', { userId: 'owner1' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('idle stop passed to ai')))
+    await env.manager.idle()
 
-    // /new resets existing session
-    expect(await env.bot.receive('/new', { userId: 'owner1' })).toEqual(['已开启新会话，之前的上下文已清空'])
+    // Natural "清空上下文" resets existing session
+    const resetReply = await env.bot.receive('清空上下文', { userId: 'owner1' })
+    expect(resetReply[0]).toContain('已开启新会话，之前的上下文已清空')
     const secondId = env.manager.of('test:bot/private:owner1')?.id
     expect(secondId).toBeTruthy()
     expect(secondId).not.toBe(firstId)
-
-    // /rollback command restores a backup and reloads the deployed plugin
-    const backupDir = path.join(env.paths.backups, 'demo', '0.1.0')
-    await mkdir(path.join(backupDir, 'lib'), { recursive: true })
-    await writeFile(path.join(backupDir, 'package.json'), JSON.stringify({ name: '@harness/demo', version: '0.1.0', main: 'lib/index.js', llbot: {} }))
-    await writeFile(path.join(backupDir, 'lib', 'index.js'), 'export const v = "0.1.0"\n')
-    await writeFile(path.join(backupDir, '.backup.json'), JSON.stringify({ version: '0.1.0', time: Date.now() }))
-    env.mockEntries.set('entry-demo', {
-      id: 'entry-demo',
-      name: '@harness/demo',
-      version: '0.2.0',
-      manifest: {},
-      disabled: false,
-      state: 'active',
-      missingDeps: [],
-      reloadCount: 0,
-      service: { required: [], optional: [], implements: [] },
-    })
-
-    const rollbackReply = await env.bot.receive('/rollback demo', { userId: 'owner1' })
-    expect(rollbackReply[0]).toContain('已回滚 @harness/demo 到 0.1.0')
-    expect(rollbackReply[0]).toContain('已重载')
-    expect(env.reloadCalls).toEqual(['entry-demo'])
-    const restored = await readFile(path.join(env.pluginRoot, '@harness', 'demo', 'lib', 'index.js'), 'utf8')
-    expect(restored).toContain('0.1.0')
-
-    // Invalid name rejected by /rollback
-    const badRollback = await env.bot.receive('/rollback BAD_NAME', { userId: 'owner1' })
-    expect(badRollback[0]).toContain('插件名 BAD_NAME 不对')
   })
 
-  it('handles /y, /n, /y! commands through chat during tool approval', async () => {
+  it('handles natural-language approvals (同意/拒绝/本会话放行) through chat during tool approval', async () => {
     const env = await setupChatEnv([
       { toolCalls: [{ id: 'c1', name: 'risky_op', arguments: '{"item":"first"}' }] },
       { toolCalls: [{ id: 'c2', name: 'risky_op', arguments: '{"item":"second"}' }] },
@@ -947,16 +918,19 @@ describe('chat/index (registerChat)', () => {
 
     // Wait for first approval prompt
     await waitFor(() => env.bot.sent.some(m => m.content.includes('需要确认 #1')))
-    const statusWithPending = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(statusWithPending[0]).toContain('待确认：#1 risky_op')
+    expect(env.approvals.pendingOf('test:bot/private:owner1')).toEqual([{ id: '1', chat: 'test:bot/private:owner1', tool: 'risky_op' }])
 
-    // Deny #1 with /n
-    const denyReply = await env.bot.receive('/n 1', { userId: 'owner1' })
+    // Non-owner cannot approve or deny
+    expect(await env.bot.receive('同意 1', { userId: 'stranger' })).toEqual([])
+    expect(env.approvals.pendingOf('test:bot/private:owner1')).toHaveLength(1)
+
+    // Deny #1 with natural Chinese reply
+    const denyReply = await env.bot.receive('拒绝 1', { userId: 'owner1' })
     expect(denyReply[0]).toContain('已拒绝 #1')
 
-    // Wait for second approval prompt -> allow-session with /y!
+    // Wait for second approval prompt -> allow-session with natural Chinese reply
     await waitFor(() => env.bot.sent.some(m => m.content.includes('需要确认 #2')))
-    const allowSessionReply = await env.bot.receive('/y! 2', { userId: 'owner1' })
+    const allowSessionReply = await env.bot.receive('本会话放行 2', { userId: 'owner1' })
     expect(allowSessionReply[0]).toContain('已同意 #2')
     expect(allowSessionReply[0]).toContain('不再询问')
 
@@ -968,8 +942,8 @@ describe('chat/index (registerChat)', () => {
     expect(env.bot.sent.some(m => m.content.includes('需要确认 #3'))).toBe(false)
   })
 
-  it('queues interjection while a turn is running without blocking /y or /stop', async () => {
-    // Part A: interjection queued while waiting on approval does not block /y
+  it('queues interjection while a turn is running without blocking approval or emergency stop', async () => {
+    // Part A: interjection queued while waiting on approval does not block approval reply
     const env = await setupChatEnv([
       { toolCalls: [{ id: 'a1', name: 'gated_tool', arguments: '{}' }] },
       { text: 'handled interjection after approval' },
@@ -993,12 +967,11 @@ describe('chat/index (registerChat)', () => {
     await env.bot.receive('also mention bananas', { userId: 'owner1' })
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已收到，会在下一步一并处理')))
 
-    const statusDuringWait = await env.bot.receive('/status', { userId: 'owner1' })
-    expect(statusDuringWait[0]).toContain('排队消息：1 条')
-    expect(statusDuringWait[0]).toContain('待确认：#1 gated_tool')
+    expect(env.manager.of('test:bot/private:owner1')?.queue).toHaveLength(1)
+    expect(env.approvals.pendingOf('test:bot/private:owner1')).toEqual([{ id: '1', chat: 'test:bot/private:owner1', tool: 'gated_tool' }])
 
-    // /y still works immediately and unblocks the turn
-    const approveReply = await env.bot.receive('/y 1', { userId: 'owner1' })
+    // Natural approval still works immediately and unblocks the turn
+    const approveReply = await env.bot.receive('同意', { userId: 'owner1' })
     expect(approveReply[0]).toContain('已同意 #1')
 
     await waitFor(() => env.bot.sent.some(m => m.content.includes('handled interjection after approval')))
@@ -1008,7 +981,7 @@ describe('chat/index (registerChat)', () => {
     const secondReqMessages = env.scripted.received[1].messages
     expect(secondReqMessages.at(-1)).toEqual({ role: 'user', content: 'also mention bananas' })
 
-    // Part B: interjection while a request is in flight does not block /stop
+    // Part B: interjection while a request is in flight does not block natural emergency stop
     const reqStarted = deferred()
     env.scripted.push({
       text: 'never finishes',
@@ -1026,8 +999,8 @@ describe('chat/index (registerChat)', () => {
 
     await env.bot.receive('queued note before stop', { userId: 'owner1' })
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已收到，会在下一步一并处理')))
-    const stopReply = await env.bot.receive('/stop', { userId: 'owner1' })
-    expect(stopReply).toContain('正在停止当前任务')
+    const stopReply = await env.bot.receive('停止', { userId: 'owner1' })
+    expect(stopReply.some(msg => msg.includes('正在停止当前任务'))).toBe(true)
 
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已停止')))
     await env.manager.idle()

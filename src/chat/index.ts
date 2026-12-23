@@ -1,18 +1,15 @@
 import { createHash } from 'node:crypto'
 import { Context, h, type Bot, type Http, type Session } from '@luckylillia-dev/plugin-sdk'
 import type { ChatPart } from '../ai.js'
-import { formatCacheSummary, type DailyBudget } from '../agent/budget.js'
+import type { DailyBudget } from '../agent/budget.js'
 import type { ChatBinding, SessionManager } from '../agent/index.js'
 import type { OwnerNotesStore } from '../agent/owner-notes.js'
 import type { AgentSession } from '../agent/session.js'
 import type { BackgroundTaskManager } from '../agent/tasks.js'
 import { VIRTUAL_SESSION } from '../tools/commands/index.js'
-import { resolveModelTarget } from '../tools/chat/index.js'
-import { formatTodo } from '../tools/files/index.js'
 import type { Sandbox } from '../tools/files/paths.js'
 import type { DeployPaths } from '../tools/framework/deploy.js'
-import { rollbackCommand } from '../tools/framework/index.js'
-import type { ApprovalGate } from './approval.js'
+import type { ApprovalAction, ApprovalGate } from './approval.js'
 import { detectMeaninglessMessage, type MeaninglessVerdict } from './meaningless.js'
 import { Outbox } from './outbox.js'
 import { Owners } from './owners.js'
@@ -85,16 +82,17 @@ function withoutMentionsOf(elements: h[], userId: string | undefined): h[] {
       : element)
 }
 
-function textOf(elements: h[]): string {
+function textOf(elements: h[], inMessage = false): string {
   let out = ''
   for (const element of elements) {
     if (element.type === 'text') out += String(element.attrs.content ?? '')
     else if (element.type === 'br') out += '\n'
     else if (element.type === 'quote' || element.type === 'author') continue
+    else if (inMessage && (element.type === 'img' || element.type === 'image')) out += '[图片]'
     else if (element.type === 'at') out += atText(element)
     else if (element.type === 'a') {
       const href = typeof element.attrs.href === 'string' ? element.attrs.href.trim() : ''
-      const label = textOf(element.children).trim()
+      const label = textOf(element.children, inMessage).trim()
       if (label && href && label !== href) out += `${label} (${href})`
       else out += label || href
     } else if (element.type === 'card') {
@@ -118,12 +116,16 @@ function textOf(elements: h[]): string {
         : undefined
       const authorLabel = author && (author.attrs.name || author.attrs.nickname || author.attrs.id)
       if (authorLabel) out += `${authorLabel}: `
-      out += textOf(element.children)
+      const childInMessage = inMessage || (element.type === 'message' && !element.attrs.forward)
+      out += textOf(element.children, childInMessage)
       if (!out.endsWith('\n')) out += '\n'
-    } else if (element.children.length) out += textOf(element.children)
+    } else if (element.children.length) out += textOf(element.children, inMessage)
   }
   return out
 }
+
+/** Max images downloaded per turn (protects multimodal context on large forward bundles) */
+const MAX_IMAGES_PER_MESSAGE = 10
 
 /** ~3.4 MB raw -> <= 4.8 MB base64, safely under Anthropic/OpenAI/Gemini per-image limits */
 const MAX_USER_IMAGE_BYTES = 3_600_000
@@ -468,16 +470,22 @@ export async function extractSessionContent(
   const bodyImages = imageUrlsOf(bodyElements)
   const quote = await extractQuote(session)
 
-  const quoteResolved = quote?.images.length
-    ? await Promise.all(quote.images.map(url => resolveImagePart(ctx, url, logger)))
+  // Cap total images per turn so huge forward bundles do not blow up multimodal context; prefer body images first
+  const keptBodyImages = bodyImages.slice(0, MAX_IMAGES_PER_MESSAGE)
+  const quoteImageBudget = Math.max(0, MAX_IMAGES_PER_MESSAGE - keptBodyImages.length)
+  const keptQuoteImages = (quote?.images ?? []).slice(0, quoteImageBudget)
+  const omittedImages = (bodyImages.length - keptBodyImages.length) + ((quote?.images.length ?? 0) - keptQuoteImages.length)
+
+  const quoteResolved = keptQuoteImages.length
+    ? await Promise.all(keptQuoteImages.map(url => resolveImagePart(ctx, url, logger)))
     : []
-  const bodyResolved = bodyImages.length
-    ? await Promise.all(bodyImages.map(url => resolveImagePart(ctx, url, logger)))
+  const bodyResolved = keptBodyImages.length
+    ? await Promise.all(keptBodyImages.map(url => resolveImagePart(ctx, url, logger)))
     : []
 
   if (quote && !quote.author && sentMemory && session.channelId) {
     const channel = chatKey(session)
-    const matchedSelf = (quote.images.length > 0 && sentMemory.matchesImage(channel, quote.images, quoteResolved, rawQuoteAttachmentHints(session)))
+    const matchedSelf = (keptQuoteImages.length > 0 && sentMemory.matchesImage(channel, keptQuoteImages, quoteResolved, rawQuoteAttachmentHints(session)))
       || (!!quote.text && sentMemory.matchesText(channel, quote.text))
     if (matchedSelf) {
       const botName = session.bot?.user?.nick || session.bot?.user?.name
@@ -493,6 +501,9 @@ export async function extractSessionContent(
     if (quote.text) quoteLines.push(`${header}\n${quote.text}`)
     else if (quote.images.length) quoteLines.push(`${header}\n（包含 ${quote.images.length} 张图片，见附图）`)
     else if (quote.id) quoteLines.push(`${header}（消息 ID: ${quote.id}，平台未返回原消息内容）`)
+  }
+  if (omittedImages > 0) {
+    quoteLines.push(`（另有 ${omittedImages} 张图片超出单次上限 ${MAX_IMAGES_PER_MESSAGE} 张已省略）`)
   }
 
   const combinedText = [...quoteLines, ...bodyText ? [bodyText] : []].join('\n\n').trim()
@@ -790,6 +801,46 @@ function buildClassifierContext(
   return sections.length ? sections.join('\n\n') : undefined
 }
 
+/** Extracts plain control text from a session (ignoring @self and quote wrappers). */
+function controlTextOf(session: Session): string {
+  const cleaned = withoutMentionsOf(session.elements ?? [], session.selfId)
+    .filter(el => el.type !== 'quote')
+  return cleaned.map(el => (el.type === 'text' ? String(el.attrs.content ?? '') : '')).join('').trim()
+}
+
+/** Parses an out-of-band owner approval reply when a tool call is waiting for confirmation. */
+export function parseApprovalReply(raw: string): { action: ApprovalAction; id?: string } | undefined {
+  const text = raw.trim()
+  if (!text) return undefined
+  const allowSession = /^(?:\/?y!|本会话放行|总是同意|全部放行)(?:\s+#?(\d+))?$/i.exec(text)
+  if (allowSession) return { action: 'allow-session', id: allowSession[1] }
+  const allow = /^(?:\/?y|yes|同意|允许|批准|确认)(?:\s+#?(\d+))?$/i.exec(text)
+  if (allow) return { action: 'allow', id: allow[1] }
+  const deny = /^(?:\/?n|no|拒绝|不同意|取消)(?:\s+#?(\d+))?$/i.exec(text)
+  if (deny) return { action: 'deny', id: deny[1] }
+  return undefined
+}
+
+/** Parses an out-of-band emergency stop request from an owner. */
+export function parseStopReply(raw: string): { explicit: boolean; id?: string } | undefined {
+  const text = raw.trim()
+  if (!text) return undefined
+  const slashStop = /^\/stop(?:\s+#?(\S+))?$/i.exec(text)
+  if (slashStop) return { explicit: true, id: slashStop[1] }
+  const naturalStop = /^(?:stop|停止|停下|中止|别做了)(?:\s+#?(\d+))?$/i.exec(text)
+  if (naturalStop) return { explicit: false, id: naturalStop[1] }
+  const cancelBg = /^取消(?:后台)?任务\s+#?(\d+)$/i.exec(text)
+  if (cancelBg) return { explicit: false, id: cancelBg[1] }
+  return undefined
+}
+
+/** Parses an out-of-band new-session reset request from an owner. */
+export function parseNewSessionReply(raw: string): boolean {
+  const text = raw.trim()
+  if (!text) return false
+  return /^(?:\/new|新会话|新对话|开启新会话|重置会话|清空上下文)$/i.test(text)
+}
+
 export function registerChat(ctx: Context, deps: ChatDeps) {
   const owners = new Owners(ctx)
   const outboxes = new Map<string, Outbox>()
@@ -854,184 +905,26 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     return deps.manager.all().filter(item => item.chat === channel || item.chat.startsWith(prefix))
   }
 
-  // Commands run before the message listener below
-  ctx.command('new', '开一个新会话', { authority: 'owner' }).action(({ session }) => {
-    if (!session.channelId) return
-    const channel = chatKey(session)
-    const key = sessionKey(session)
-    const outbox = outboxOf(channel, session)
-    const had = !!deps.manager.of(key)
-    const fresh = deps.manager.open(key, bindingOf(channel, outbox), true, { isGroup: !session.isDirect })
-    if (!session.isDirect) fresh.lastGroupSeq = ambient.latestSeq(channel)
-    return had ? '已开启新会话，之前的上下文已清空' : '已开启新会话'
-  })
-
-  ctx.command('stop [id:string]', '停止当前 AI 任务或指定后台任务', { authority: 'owner' }).action(({ session }, rawId?: string) => {
-    if (!session.channelId) return
-    const id = rawId ? h.unescape(rawId).trim() : ''
-    if (id && deps.tasks) {
-      const cancelled = deps.tasks.cancel(id)
-      return cancelled ? `已取消后台任务 #${cancelled.id}（${cancelled.model}）` : `没有正在运行的后台任务 #${id.replace(/^#/, '')}`
-    }
-    const key = sessionKey(session)
-    const current = deps.manager.of(key)
-    if (current && deps.manager.stop(current)) return '正在停止当前任务'
-    if (!session.isDirect) {
-      let stopped = 0
-      for (const item of channelSessionsOf(chatKey(session))) {
-        if (deps.manager.stop(item)) stopped++
-      }
-      if (stopped) return stopped === 1 ? '正在停止当前群聊任务' : `正在停止本群 ${stopped} 个运行中的任务`
-    }
-    if (deps.tasks) {
-      const bgCancelled = deps.tasks.cancelByChat(chatKey(session))
-      if (bgCancelled) return bgCancelled === 1 ? '已取消当前对话的后台任务' : `已取消当前对话的 ${bgCancelled} 个后台任务`
-    }
-    return '当前没有正在运行的任务'
-  })
-
-  ctx.command('status', '查看 Harness 状态', { authority: 'owner' }).action(async ({ session }) => {
-    if (!session.channelId) return
-    const channel = chatKey(session)
-    const key = sessionKey(session)
-    const current = deps.manager.of(key)
-    const snap = await deps.daily.snapshot()
-    const spent = snap.total
-    const limit = deps.dailyBudget()
-    const pending = deps.approvals.pendingOf(channel)
-
-    const lines = [`模型：${current?.displayModel() || deps.model()}`]
-    if (!current) {
-      lines.push('会话：暂无')
-    } else if (current.turn) {
-      lines.push(`状态：运行中（第 ${current.turn.step} 步${current.turn.status ? `，${current.turn.status}` : ''}）`)
-    } else {
-      lines.push('状态：空闲')
-    }
-    if (!session.isDirect) {
-      const groupSessions = channelSessionsOf(channel)
-      if (groupSessions.length > 1 || (!current && groupSessions.length > 0)) {
-        const runningCount = groupSessions.filter(item => !!item.turn).length
-        lines.push(`本群活跃会话：${groupSessions.length} 个（运行中 ${runningCount} 个）`)
-      }
-    }
-    if (current?.queue.length) lines.push(`排队消息：${current.queue.length} 条`)
-    const runningBg = deps.tasks?.running(channel) ?? []
-    if (runningBg.length) {
-      lines.push(`后台任务：${runningBg.map(item => `#${item.id} ${item.model}（${item.progress}%，${item.phase}）`).join('；')}`)
-    }
-    if (pending.length) lines.push(`待确认：${pending.map(item => `#${item.id} ${item.tool}`).join('、')}`)
-    if (current) {
-      const curCache = formatCacheSummary(current.usage.input, current.usage.cacheRead ?? 0, current.usage.cacheWrite ?? 0)
-      lines.push(`本会话用量：输入 ${current.usage.input} / 输出 ${current.usage.output} token${curCache}`)
-    }
-    const dailyCache = formatCacheSummary(snap.input, snap.cacheRead, snap.cacheWrite)
-    lines.push(`今日用量：${spent}${limit ? ` / ${limit}` : ''} token${dailyCache}`)
-    if (current?.todo.length) lines.push(`任务清单：\n${formatTodo(current.todo)}`)
-    return h.text(lines.join('\n'))
-  })
-
-  ctx.command('y [id:string]', '同意 AI 的操作请求', { authority: 'owner' }).action(({ session }, id?: string) => {
-    if (!session.channelId) return
-    return h.text(deps.approvals.decide(chatKey(session), id ? h.unescape(id) : undefined, 'allow', session.userId))
-  })
-
-  ctx.command('n [id:string]', '拒绝 AI 的操作请求', { authority: 'owner' }).action(({ session }, id?: string) => {
-    if (!session.channelId) return
-    return h.text(deps.approvals.decide(chatKey(session), id ? h.unescape(id) : undefined, 'deny', session.userId))
-  })
-
-  ctx.command('y! [id:string]', '本会话内同意 AI 使用这个工具', { authority: 'owner' }).action(({ session }, id?: string) => {
-    if (!session.channelId) return
-    return h.text(deps.approvals.decide(chatKey(session), id ? h.unescape(id) : undefined, 'allow-session', session.userId))
-  })
-
-  ctx.command('rollback <name:string>', '回滚一个已部署的 @harness 插件', { authority: 'owner' }).action(async (_, name: string) => {
-    return h.text(await rollbackCommand(ctx, deps.paths, h.unescape(name)))
-  })
-
-  ctx.command('compact', '压缩当前会话较早的上下文为摘要', { authority: 'owner' }).action(async ({ session }) => {
-    if (!session.channelId) return
-    if (!deps.compact) return '当前未启用上下文压缩'
-    const current = deps.manager.of(sessionKey(session))
-    if (!current) return '当前没有活跃会话'
-    if (current.turn) return '当前任务正在运行中，请等它结束或先 /stop 再压缩'
-    try {
-      const outcome = await deps.compact(current)
-      if (!outcome.compacted) return '当前会话历史较短，暂时不需要压缩'
-      return h.text(`已压缩较早的上下文为摘要（${outcome.summary?.length ?? 0} 字），接下来会按摘要加最近对话继续`)
-    } catch (error) {
-      return h.text(`压缩失败：${error instanceof Error ? error.message : String(error)}`)
-    }
-  })
-
-  ctx.command('model [spec:text]', '查看或动态切换当前会话的模型（/model 服务/模型 或 /model reset）', { authority: 'owner' }).action(({ session }, rawSpec?: string) => {
-    if (!session.channelId) return
-    const channel = chatKey(session)
-    const key = sessionKey(session)
-    const spec = rawSpec ? h.unescape(rawSpec).trim() : ''
-    const current = deps.manager.of(key)
-
-    if (!spec || spec === 'list' || spec === 'ls') {
-      const active = current?.displayModel() || deps.model()
-      const services = ctx.get('ai')?.list?.() ?? []
-      const lines = [`当前会话模型：${active}${current?.modelOverride ? '（已临时切换）' : '（默认）'}`]
-      if (services.length) {
-        lines.push('可用服务与模型：')
-        for (const s of services) {
-          const preview = s.models.slice(0, 8).join('、')
-          const extra = s.models.length > 8 ? ` 等共 ${s.models.length} 个` : ''
-          lines.push(`- ${s.name}：${preview || '（无模型）'}${extra}`)
-        }
-      }
-      lines.push('用法：/model 服务名/模型名，或 /model reset 恢复默认')
-      return h.text(lines.join('\n'))
-    }
-
-    const outbox = outboxOf(channel, session)
-    const targetSession = current ?? deps.manager.open(key, bindingOf(channel, outbox), false, { isGroup: !session.isDirect })
-    if (spec === 'reset' || spec === 'default') {
-      targetSession.modelOverride = undefined
-      return h.text(`已恢复当前会话默认模型：${deps.model()}`)
-    }
-
-    const parts = spec.split(/\s+/).filter(Boolean)
-    const resolved = parts.length >= 2
-      ? resolveModelTarget(ctx, parts[0], parts.slice(1).join(' '))
-      : resolveModelTarget(ctx, undefined, parts[0])
-    if (typeof resolved === 'string') return h.text(resolved)
-    targetSession.modelOverride = { ai: resolved.ai, model: resolved.model }
-    return h.text(`已将当前会话切换为 ${resolved.label}（保留完整上下文与工具能力）`)
-  })
-
-  if (deps.ownerNotes) {
-    const notes = deps.ownerNotes
-    ctx.command('note [text:text]', '查看或管理主人的长期要求（不会随上下文丢失）', { authority: 'owner' }).action(async (_, rawText?: string) => {
-      const text = rawText ? h.unescape(rawText).trim() : ''
-      if (!text || text === 'list' || text === 'ls') {
-        return h.text(notes.formatList())
-      }
-      if (text === 'clear') {
-        const count = await notes.clear()
-        return h.text(count ? `已清空全部 ${count} 条主人长期要求` : '当前没有保存的主人长期要求')
-      }
-      const delMatch = /^(?:del|rm|delete|remove)\s+#?(\S+)$/i.exec(text)
-      if (delMatch) {
-        const removed = await notes.remove(delMatch[1])
-        return h.text(removed ? `已删除主人要求 #${removed.id}：${removed.content}` : `找不到编号为 #${delMatch[1]} 的主人要求`)
-      }
-      const addText = text.replace(/^add\s+/i, '').trim()
-      const added = await notes.add(addText)
-      if (typeof added === 'string') return h.text(added)
-      return h.text(`已记住主人要求 #${added.id}：${added.content}`)
-    })
-  }
-
+  // Zero registered slash commands: out-of-band owner controls (approval, emergency stop, new session)
+  // are intercepted directly in the message listener so Harness never pollutes the global command list.
   ctx.on('bot/message', async (session, next) => {
     if ((session as unknown as Record<symbol, unknown>)[VIRTUAL_SESSION]) return next()
     if (!session.channelId) return next()
     const isGroup = !session.isDirect
     const channel = chatKey(session)
+    const reply = { messageId: session.messageId, referrer: session.event?.referrer, userId: session.userId }
+    const controlText = controlTextOf(session)
+
+    // 1. Pending tool approvals: owner may reply directly (even without @bot in groups, or via QQ buttons)
+    if (controlText && deps.approvals.pendingOf(channel).length > 0) {
+      const parsedApproval = parseApprovalReply(controlText)
+      if (parsedApproval && await owners.is(session)) {
+        const resultText = deps.approvals.decide(channel, parsedApproval.id, parsedApproval.action, session.userId)
+        await outboxOf(channel, session).send(resultText, reply)
+        return
+      }
+    }
+
     if (isGroup) {
       if (!(deps.allowGroups?.() ?? false)) return next()
       if (!session.stripped.atSelf && !hasAtSelf(session.elements ?? [], session.selfId)) {
@@ -1045,11 +938,66 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     const ownerOnly = deps.ownerOnly?.() ?? true
     const isOwner = await owners.is(session)
     if (ownerOnly && !isOwner) return next()
+
+    const outbox = outboxOf(channel, session)
+
+    // 2. Out-of-band owner controls (never go through the AI model so they still work if a turn is stuck or the API is down)
+    if (isOwner && controlText) {
+      const stopReq = parseStopReply(controlText)
+      if (stopReq) {
+        if (stopReq.id && deps.tasks) {
+          const cancelled = deps.tasks.cancel(stopReq.id)
+          if (cancelled) {
+            await outbox.send(`已取消后台任务 #${cancelled.id}（${cancelled.model}）`, reply)
+            return
+          }
+          if (stopReq.explicit) {
+            await outbox.send(`没有正在运行的后台任务 #${stopReq.id.replace(/^#/, '')}`, reply)
+            return
+          }
+        } else {
+          const key = sessionKey(session)
+          const current = deps.manager.of(key)
+          if (current && deps.manager.stop(current)) {
+            await outbox.send('正在停止当前任务', reply)
+            return
+          }
+          if (isGroup) {
+            let stopped = 0
+            for (const item of channelSessionsOf(channel)) {
+              if (deps.manager.stop(item)) stopped++
+            }
+            if (stopped) {
+              await outbox.send(stopped === 1 ? '正在停止当前群聊任务' : `正在停止本群 ${stopped} 个运行中的任务`, reply)
+              return
+            }
+          }
+          if (deps.tasks) {
+            const bgCancelled = deps.tasks.cancelByChat(channel)
+            if (bgCancelled) {
+              await outbox.send(bgCancelled === 1 ? '已取消当前对话的后台任务' : `已取消当前对话的 ${bgCancelled} 个后台任务`, reply)
+              return
+            }
+          }
+          if (stopReq.explicit) {
+            await outbox.send('当前没有正在运行的任务', reply)
+            return
+          }
+        }
+      }
+
+      if (parseNewSessionReply(controlText)) {
+        const key = sessionKey(session)
+        const had = !!deps.manager.of(key)
+        const fresh = deps.manager.open(key, bindingOf(channel, outbox), true, { isGroup })
+        if (isGroup) fresh.lastGroupSeq = ambient.latestSeq(channel)
+        await outbox.send(had ? '已开启新会话，之前的上下文已清空' : '已开启新会话', reply)
+        return
+      }
+    }
+
     const rawContent = await extractSessionContent(ctx, session, logger, sentMemory)
     if (!rawContent) return next()
-
-    const reply = { messageId: session.messageId, referrer: session.event?.referrer, userId: session.userId }
-    const outbox = outboxOf(channel, session)
 
     const dispatchToAgent = () => {
       let content = isGroup && !ownerOnly ? prefixSender(rawContent, session, isOwner) : rawContent

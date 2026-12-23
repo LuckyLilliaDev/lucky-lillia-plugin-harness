@@ -265,7 +265,7 @@ export function registerFileTools(ctx: Context, sandbox: Sandbox) {
 
   ctx.tool({
     name: 'todo',
-    description: '整体替换任务清单：每次都传完整的列表，每项是内容和状态（pending 没开始、in_progress 进行中、done 完成）。多步骤的任务先列清单，做完一项就更新，帮你保持方向；主人用 /status 也能看到。',
+    description: '整体替换任务清单：每次都传完整的列表，每项是内容和状态（pending 没开始、in_progress 进行中、done 完成）。多步骤的任务先列清单，做完一项就更新，帮你保持方向；主人也能在 WebUI 查看。',
     parameters: Schema.object({
       items: Schema.array(Schema.object({
         content: Schema.string().required().description('要做的事'),

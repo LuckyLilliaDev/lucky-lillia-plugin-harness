@@ -30,7 +30,7 @@ interface Entry {
 
 /**
  * Pending tool approvals by short numeric ID (design §10).
- * Each request waits for `/y`, `/n`, `/y!`, a WebUI decision, a timeout or the turn's abort signal.
+ * Each request waits for an owner's chat reply (e.g. 同意/拒绝/y/n), a WebUI decision, a timeout or the turn's abort signal.
  */
 export class ApprovalGate {
   private seq = 0
@@ -82,14 +82,14 @@ export class ApprovalGate {
     const ms = timeoutMs ?? this.timeout()
     const sessionAllowed = request.tool.sessionApproval !== false
     const hint = sessionAllowed
-      ? `回复 \`/y ${id}\` 同意，\`/n ${id}\` 拒绝，\`/y! ${id}\` 本会话内这个工具都放行`
-      : `回复 \`/y ${id}\` 同意，\`/n ${id}\` 拒绝（这个操作每次都要确认）`
+      ? `回复 \`同意 ${id}\` 或 \`拒绝 ${id}\`（也可回复 \`本会话放行 ${id}\`，单条待确认时可省略编号）`
+      : `回复 \`同意 ${id}\` 或 \`拒绝 ${id}\`（这个操作每次都要确认）`
     const body = `**需要确认 #${id}（\`${request.tool.name}\`）**\n\n${request.text}${sessionAllowed ? '' : '\n\n这个操作每次都要确认'}`
     const fallbackMessage = `**需要确认 #${id}（\`${request.tool.name}\`）**\n\n${request.text}\n\n${hint}`
     const buttons = [
-      h('button', { type: 'input', text: `/y ${id}`, style: 1 }, '同意'),
-      h('button', { type: 'input', text: `/n ${id}`, style: 0 }, '拒绝'),
-      ...sessionAllowed ? [h('button', { type: 'input', text: `/y! ${id}`, style: 0 }, '本会话放行')] : [],
+      h('button', { type: 'input', text: `同意 ${id}`, style: 1 }, '同意'),
+      h('button', { type: 'input', text: `拒绝 ${id}`, style: 0 }, '拒绝'),
+      ...sessionAllowed ? [h('button', { type: 'input', text: `本会话放行 ${id}`, style: 0 }, '本会话放行')] : [],
     ]
     const rich: h.Fragment = [h('markdown', {}, h.text(body)), h('button-group', {}, buttons)]
 
@@ -160,7 +160,7 @@ export class ApprovalGate {
       if (!mine.length) return '当前没有待确认的请求'
       if (mine.length > 1) {
         const list = mine.map(item => `#${item.id} ${item.request.tool.name}`).join('、')
-        return `当前有 ${mine.length} 个待确认请求（${list}），请带上编号，例如 /y ${mine[0].id}`
+        return `当前有 ${mine.length} 个待确认请求（${list}），请带上编号，例如 同意 ${mine[0].id}`
       }
       entry = mine[0]
     } else {
@@ -172,7 +172,7 @@ export class ApprovalGate {
     const tool = entry.request.tool
     if (action === 'allow-session') {
       if (tool.sessionApproval === false) {
-        return `${tool.name} 不能在本会话内批量放行，每次都要单独确认；同意这一次请回复 /y ${entry.id}`
+        return `${tool.name} 不能在本会话内批量放行，每次都要单独确认；同意这一次请回复 同意 ${entry.id}`
       }
       entry.session.allowed.add(tool.name)
       entry.settle('allowed', { allowed: true }, by)
