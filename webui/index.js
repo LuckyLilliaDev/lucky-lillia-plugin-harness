@@ -1,6 +1,7 @@
 // Plain ES module, no build step: React and the SDK come from the WebUI's import map.
 import { createElement as h, Fragment, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import * as webuiSdk from '@luckylillia-dev/plugin-sdk/webui'
 import { Icon, PathInput, SchemaSettings, SelectInput, StatusNotice, usePluginConfig, usePluginContext } from '@luckylillia-dev/plugin-sdk/webui'
 
 // Shown before harness runs (e.g. configuring while disabled) and used for Chinese labels of built-in tools.
@@ -389,29 +390,7 @@ const PLATFORM_LABELS = {
   qqguild: 'QQ 频道',
 }
 
-const SCOPE_MODES = [
-  { value: 'all', label: '全部' },
-  { value: 'allow', label: '仅限指定' },
-  { value: 'deny', label: '排除指定' },
-]
-
-const SCOPE_COMBINATORS = [
-  { value: 'or', label: '满足任一规则（OR）', hint: '任意一条规则命中即生效' },
-  { value: 'and', label: '满足全部规则（AND）', hint: '所有规则同时满足才生效' },
-]
-
-function flatScopeFields(scope) {
-  if (!scope || typeof scope !== 'object') return {}
-  const flat = {}
-  if (Array.isArray(scope.platforms) && scope.platforms.length) flat.platforms = scope.platforms
-  if (Array.isArray(scope.bots) && scope.bots.length) flat.bots = scope.bots
-  if (scope.guilds) flat.guilds = scope.guilds
-  if (scope.users) flat.users = scope.users
-  if (scope.direct === false) flat.direct = false
-  return flat
-}
-
-function cleanScope(scope) {
+function fallbackCleanScope(scope) {
   if (!scope || typeof scope !== 'object') return undefined
   const result = {}
   if (Array.isArray(scope.platforms) && scope.platforms.length) result.platforms = scope.platforms
@@ -421,7 +400,7 @@ function cleanScope(scope) {
   if (scope.direct === false) result.direct = false
   const hasFlat = Object.keys(result).length > 0
   if (Array.isArray(scope.rules) && scope.rules.length) {
-    const cleanedRules = scope.rules.map(cleanScope).filter(Boolean)
+    const cleanedRules = scope.rules.map(fallbackCleanScope).filter(Boolean)
     if (cleanedRules.length === 1 && !hasFlat) return cleanedRules[0]
     if (cleanedRules.length >= 1) {
       result.match = scope.match === 'and' ? 'and' : 'or'
@@ -430,6 +409,8 @@ function cleanScope(scope) {
   }
   return Object.keys(result).length ? result : undefined
 }
+
+const cleanScope = scope => (typeof webuiSdk.cleanScope === 'function' ? webuiSdk.cleanScope(scope) : fallbackCleanScope(scope))
 
 function summarizeScope(scope) {
   const cleaned = cleanScope(scope)
@@ -456,134 +437,20 @@ function summarizeScope(scope) {
   return parts.join(' · ') || '全部范围'
 }
 
-function toggledList(list, item, on) {
-  const rest = (list || []).filter(other => other !== item)
-  return on ? [...rest, item] : rest
-}
-
-function parseFilterIds(raw) {
-  return raw.split(/[\s,，]+/).map(id => id.trim()).filter(Boolean)
-}
-
-function ScopeFilterInput({ label, hint, value, onChange, syncKey }) {
-  const mode = value?.mode || 'all'
-  const [text, setText] = useState(value?.ids?.join('\n') || '')
-
-  useEffect(() => {
-    setText(value?.ids?.join('\n') || '')
-  }, [syncKey])
-
-  useEffect(() => {
-    if (!value) setText('')
-  }, [value])
-
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-    h('div', { className: 'flex items-center gap-3 flex-wrap' },
-      h('span', { className: 'text-sm text-theme w-12 flex-shrink-0', style: { lineHeight: 1.6 } }, label),
-      h('div', { className: 'flex flex-wrap', style: { gap: 8 } },
-        SCOPE_MODES.map(option => h('button', {
-          key: option.value,
-          type: 'button',
-          onClick: () => onChange(option.value === 'all' ? undefined : { mode: option.value, ids: parseFilterIds(text) }),
-          className: `px-3 py-1 rounded-full text-xs whitespace-nowrap transition-colors ${mode === option.value ? 'gradient-primary text-white' : 'bg-theme-item text-theme-secondary hover:text-theme'}`,
-        }, option.label)),
-      ),
-    ),
-    mode !== 'all' && h('textarea', {
-      value: text,
-      onChange: (event) => {
-        const nextText = event.target.value
-        setText(nextText)
-        onChange({ mode, ids: parseFilterIds(nextText) })
-      },
-      rows: 3,
-      placeholder: hint,
-      className: 'input-field font-mono text-sm resize-y',
-      style: { minHeight: '84px', lineHeight: 1.5 },
-    }),
-  )
-}
-
-function ScopeRuleFields({ value, onChange, bots, syncKey }) {
-  const scope = value || {}
-  const setPatch = patch => onChange({ ...scope, ...patch })
-  const platforms = [...new Set(['ntqq', 'qq', ...bots.map(bot => bot.platform).filter(Boolean), ...(scope.platforms || [])])]
-  const accounts = [...new Set([...bots.map(bot => bot.sid).filter(Boolean), ...(scope.bots || [])])]
-  const chipClass = on => `px-3 py-1 rounded-full text-xs whitespace-nowrap max-w-full truncate transition-colors ${on ? 'gradient-primary text-white' : 'bg-theme-item text-theme-secondary hover:text-theme'}`
-
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-    h('div', { className: 'flex items-center gap-3 flex-wrap' },
-      h('span', { className: 'text-sm text-theme w-12 flex-shrink-0', style: { lineHeight: 1.6 } }, '平台'),
-      h('div', { className: 'flex flex-wrap flex-1 min-w-0 items-center', style: { gap: 8 } },
-        platforms.map(platform => h('button', {
-          key: platform,
-          type: 'button',
-          className: chipClass(!!scope.platforms?.includes(platform)),
-          onClick: () => setPatch({ platforms: toggledList(scope.platforms, platform, !scope.platforms?.includes(platform)) }),
-        }, PLATFORM_LABELS[platform] || platform)),
-        h('span', { className: 'text-xs text-theme-hint ml-1', style: { lineHeight: 1.6 } }, '不选则默认全部平台'),
-      ),
-    ),
-    accounts.length > 1 && h('div', { className: 'flex items-center gap-3 flex-wrap' },
-      h('span', { className: 'text-sm text-theme w-12 flex-shrink-0', style: { lineHeight: 1.6 } }, '账号'),
-      h('div', { className: 'flex flex-wrap flex-1 min-w-0 items-center', style: { gap: 8 } },
-        accounts.map((sid) => {
-          const bot = bots.find(other => other.sid === sid)
-          return h('button', {
-            key: sid,
-            type: 'button',
-            className: chipClass(!!scope.bots?.includes(sid)),
-            onClick: () => setPatch({ bots: toggledList(scope.bots, sid, !scope.bots?.includes(sid)) }),
-          }, bot?.name ? `${bot.name}（${bot.selfId}）` : sid)
-        }),
-        h('span', { className: 'text-xs text-theme-hint ml-1', style: { lineHeight: 1.6 } }, '不选则默认全部账号'),
-      ),
-    ),
-    h(ScopeFilterInput, {
-      label: '群',
-      hint: '群号（官方机器人填群 openid），每行一个或用逗号分隔；指定单平台可写为 平台:群号',
-      value: scope.guilds,
-      onChange: guilds => setPatch({ guilds }),
-      syncKey,
-    }),
-    h(ScopeFilterInput, {
-      label: '用户',
-      hint: 'QQ 号（官方机器人填用户 openid），每行一个或用逗号分隔',
-      value: scope.users,
-      onChange: users => setPatch({ users }),
-      syncKey,
-    }),
-    h('label', { className: 'flex flex-wrap items-center gap-x-3 gap-y-1.5 cursor-pointer' },
-      h('span', { className: 'text-sm text-theme w-12 flex-shrink-0', style: { lineHeight: 1.6 } }, '私聊'),
-      h('input', {
-        type: 'checkbox',
-        className: 'switch-toggle',
-        checked: scope.direct !== false,
-        onChange: event => setPatch({ direct: event.target.checked ? undefined : false }),
-      }),
-      h('span', { className: 'text-xs text-theme-hint', style: { lineHeight: 1.6 } }, '关闭后不向 Harness 分发私聊消息'),
-    ),
-  )
-}
-
 function ScopeSection() {
   const ctx = usePluginContext()
+  const HostScopeEditor = webuiSdk.ScopeEditor
   const [entryId, setEntryId] = useState(null)
   const [savedScope, setSavedScope] = useState(undefined)
   const [draft, setDraft] = useState(undefined)
-  const [bots, setBots] = useState([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [loadError, setLoadError] = useState('')
-  const [syncKey, setSyncKey] = useState(0)
 
   useEffect(() => {
     let alive = true
-    Promise.all([
-      ctx.api('/api/plugins'),
-      ctx.api('/api/bots').catch(() => []),
-    ]).then(
-      ([pluginsList, botsList]) => {
+    ctx.api('/api/plugins').then(
+      (pluginsList) => {
         if (!alive) return
         const list = Array.isArray(pluginsList) ? pluginsList : []
         const entry = list.find(item => item?.name === ctx.plugin.name)
@@ -593,9 +460,7 @@ function ScopeSection() {
           setEntryId(entry.id)
           setSavedScope(entry.scope || undefined)
           setDraft(entry.scope || undefined)
-          setSyncKey(k => k + 1)
         }
-        setBots(Array.isArray(botsList) ? botsList : [])
         setLoading(false)
       },
       (error) => {
@@ -607,16 +472,9 @@ function ScopeSection() {
     return () => { alive = false }
   }, [ctx])
 
-  const scope = draft || {}
-  const isMulti = Array.isArray(scope.rules) && scope.rules.length > 0
-  const baseFlat = flatScopeFields(scope)
-  const hasBaseFlat = Object.keys(baseFlat).length > 0
-  const match = scope.match === 'and' ? 'and' : 'or'
-  const rules = isMulti ? scope.rules : []
   const cleanedDraft = cleanScope(draft)
   const cleanedSaved = cleanScope(savedScope)
   const dirty = JSON.stringify(cleanedDraft ?? null) !== JSON.stringify(cleanedSaved ?? null)
-  const chipClass = on => `px-3 py-1 rounded-full text-xs whitespace-nowrap transition-colors ${on ? 'gradient-primary text-white' : 'bg-theme-item text-theme-secondary hover:text-theme'}`
 
   const saveScope = async () => {
     if (!entryId || saving) return
@@ -629,53 +487,12 @@ function ScopeSection() {
       const next = updated?.scope || cleanedDraft
       setSavedScope(next || undefined)
       setDraft(next || undefined)
-      setSyncKey(k => k + 1)
       ctx.toast('生效范围已保存并立即生效', 'success')
     } catch (error) {
       ctx.toast(error instanceof Error ? error.message : '保存生效范围失败', 'error')
     } finally {
       setSaving(false)
     }
-  }
-
-  const resetAll = () => {
-    setDraft(undefined)
-    setSyncKey(k => k + 1)
-  }
-
-  const enableMulti = () => {
-    setDraft({ match: 'or', rules: [flatScopeFields(scope), {}] })
-    setSyncKey(k => k + 1)
-  }
-
-  const updateRule = (index, nextRule) => {
-    const nextRules = rules.map((item, i) => (i === index ? nextRule : item))
-    setDraft({ ...baseFlat, match, rules: nextRules })
-  }
-
-  const removeRule = (index) => {
-    const nextRules = rules.filter((_, i) => i !== index)
-    if (nextRules.length <= 1 && !hasBaseFlat) {
-      setDraft(nextRules[0] || undefined)
-    } else {
-      setDraft({ ...baseFlat, match, rules: nextRules })
-    }
-    setSyncKey(k => k + 1)
-  }
-
-  const addRule = () => {
-    setDraft({ ...baseFlat, match, rules: [...rules, {}] })
-  }
-
-  const activeCombinator = SCOPE_COMBINATORS.find(item => item.value === match) || SCOPE_COMBINATORS[0]
-  const ruleCardStyle = {
-    padding: 14,
-    borderRadius: 12,
-    border: '1px solid var(--hairline, rgba(128,128,128,0.22))',
-    background: 'var(--fill-quiet, rgba(128,128,128,0.05))',
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 12,
   }
 
   return h('div', { className: 'card p-4 sm:p-6 mb-4' },
@@ -695,103 +512,30 @@ function ScopeSection() {
         h('p', { className: 'text-xs text-theme-muted', style: { margin: 0, lineHeight: 1.65 } },
           '范围外的消息、事件与指令不会分发给 Harness。支持单条规则或多规则组 AND / OR 组合，保存后立即生效，无需重启。'),
         loadError && h('p', { style: errorStyle }, loadError),
-        !loading && !loadError && !isMulti && h(Fragment, null,
-          h(ScopeRuleFields, { value: scope, onChange: next => setDraft(next), bots, syncKey }),
-          h('div', { style: { ...row, justifyContent: 'space-between', paddingTop: 4 } },
-            h('button', {
-              type: 'button',
-              className: 'btn-glass text-xs',
-              style: nowrapBtn,
-              disabled: saving,
-              onClick: enableMulti,
-            }, '+ 添加规则组（AND / OR 组合）'),
-            h('div', { style: row },
-              cleanedDraft && h('button', {
-                type: 'button',
-                className: 'btn-glass text-xs',
-                style: nowrapBtn,
-                disabled: saving,
-                onClick: resetAll,
-              }, '重置为全部'),
-              h('button', {
-                type: 'button',
-                className: dirty ? 'btn-primary text-sm' : 'btn-glass text-sm',
-                style: nowrapBtn,
-                disabled: !dirty || saving,
-                onClick: saveScope,
-              }, saving ? '保存中…' : '保存生效范围'),
-            ),
-          ),
-        ),
-        !loading && !loadError && isMulti && h(Fragment, null,
-          hasBaseFlat && h('div', { style: ruleCardStyle },
-            h('span', { className: 'text-xs font-medium text-theme-secondary' }, '基础公共条件（与下方规则组为 AND 关系）'),
-            h(ScopeRuleFields, {
-              value: baseFlat,
-              onChange: nextFlat => setDraft({ ...flatScopeFields(nextFlat), match, rules }),
-              bots,
-              syncKey,
-            }),
-          ),
-          h('div', { style: { ...row, justifyContent: 'space-between' } },
-            h('div', { className: 'flex items-center flex-wrap', style: { gap: 8 } },
-              SCOPE_COMBINATORS.map(option => h('button', {
-                key: option.value,
-                type: 'button',
-                className: chipClass(match === option.value),
-                onClick: () => setDraft({ ...baseFlat, match: option.value, rules }),
-              }, option.label)),
-              h('span', { className: 'text-xs text-theme-hint ml-1', style: { lineHeight: 1.6 } }, activeCombinator.hint),
-            ),
-            h('button', {
-              type: 'button',
-              className: 'btn-glass text-xs',
-              style: nowrapBtn,
-              disabled: saving,
-              onClick: addRule,
-            }, '+ 添加规则'),
-          ),
-          rules.map((rule, index) => {
-            const preview = cleanScope(rule) ? summarizeScope(rule) : '（未填写，保存时将忽略）'
-            return h('div', { key: `${syncKey}-${index}`, style: ruleCardStyle },
-              h('div', { style: { ...row, justifyContent: 'space-between' } },
-                h('div', { className: 'flex items-center gap-2 min-w-0' },
-                  h('span', { className: 'text-xs font-semibold text-theme' }, `规则 ${index + 1}`),
-                  h('span', { className: 'text-xs text-theme-hint truncate' }, preview),
-                ),
-                h('button', {
+        !loading && !loadError && (HostScopeEditor
+          ? h(Fragment, null,
+              h(HostScopeEditor, { value: draft, onChange: setDraft }),
+              h('div', { style: { ...row, justifyContent: 'flex-end', paddingTop: 4 } },
+                cleanedDraft && h('button', {
                   type: 'button',
-                  className: 'btn-glass text-xs text-red-500',
+                  className: 'btn-glass text-xs',
                   style: nowrapBtn,
                   disabled: saving,
-                  onClick: () => removeRule(index),
-                }, '删除'),
+                  onClick: () => setDraft(undefined),
+                }, '重置为全部'),
+                h('button', {
+                  type: 'button',
+                  className: dirty ? 'btn-primary text-sm' : 'btn-glass text-sm',
+                  style: nowrapBtn,
+                  disabled: !dirty || saving,
+                  onClick: saveScope,
+                }, saving ? '保存中…' : '保存生效范围'),
               ),
-              h(ScopeRuleFields, {
-                value: rule,
-                onChange: nextRule => updateRule(index, nextRule),
-                bots,
-                syncKey,
-              }),
             )
-          }),
-          h('div', { style: { ...row, justifyContent: 'flex-end', paddingTop: 4 } },
-            cleanedDraft && h('button', {
-              type: 'button',
-              className: 'btn-glass text-xs',
-              style: nowrapBtn,
-              disabled: saving,
-              onClick: resetAll,
-            }, '重置为全部'),
-            h('button', {
-              type: 'button',
-              className: dirty ? 'btn-primary text-sm' : 'btn-glass text-sm',
-              style: nowrapBtn,
-              disabled: !dirty || saving,
-              onClick: saveScope,
-            }, saving ? '保存中…' : '保存生效范围'),
-          ),
-        ),
+          : h('p', { className: 'text-xs text-theme-muted', style: { margin: 0 } },
+              '当前 LLBot 版本暂未导出内嵌过滤器组件，请升级本体或在',
+              h('a', { href: '#plugins', className: 'text-pink-500 underline underline-offset-2 mx-1' }, '插件页'),
+              '配置 Harness 的生效范围。')),
       ),
     ),
   )
