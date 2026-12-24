@@ -1,8 +1,11 @@
 // Plain ES module, no build step: React and the SDK come from the WebUI's import map.
-import { createElement as h, Fragment, useEffect, useId, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import * as webuiSdk from '@luckylillia-dev/plugin-sdk/webui'
-import { Icon, PathInput, SchemaSettings, SelectInput, StatusNotice, usePluginConfig, usePluginContext } from '@luckylillia-dev/plugin-sdk/webui'
+import {
+  DurationInput, Icon, PathInput, PluginIcon, SchemaForm, SelectInput, StatusNotice,
+  usePluginConfig, usePluginContext, usePluginStatus,
+} from '@luckylillia-dev/plugin-sdk/webui'
 
 // Shown before harness runs (e.g. configuring while disabled) and used for Chinese labels of built-in tools.
 const BUILTIN_TOOLS = [
@@ -55,7 +58,15 @@ const BUILTIN_TOOLS = [
   { name: 'message_delete', label: '撤回或删除消息', defaultPolicy: 'ask', readonly: false },
 ]
 
+// Hardcoded owner-only tools in backend (src/index.ts); never offer them in nonOwnerAllowedTools.
+const STRICT_OWNER_ONLY_TOOLS = new Set(['owner_notes_manage', 'model_switch', 'task_cancel'])
 const BUILTIN_LABELS = new Map(BUILTIN_TOOLS.map(item => [item.name, item.label]))
+
+const DEFAULT_QUEUE_NOTICE = '已收到，会在下一步一并处理'
+const DEFAULT_GROUP_CONTEXT_MAX = 30
+const DEFAULT_PROACTIVE_PROBABILITY = 0.1
+const DEFAULT_PROACTIVE_COOLDOWN = 60_000
+const DEFAULT_MUTE_DURATION = 600_000
 
 const POLICY_LABELS = {
   allow: '自动放行',
@@ -69,16 +80,53 @@ const POLICY_OPTIONS = [
   { value: 'deny', label: '禁止调用' },
 ]
 
-const stack = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 10, minWidth: 0 }
+const DEFAULT_POLICY_OPTIONS = [
+  { value: 'default', label: '按工具默认（只读自动放行，修改和部署每次确认）' },
+  { value: 'allow', label: '全部默认放行（免确认）' },
+  { value: 'ask', label: '全部每次确认' },
+  { value: 'deny', label: '全部禁止（白名单模式）' },
+]
+
+const TABS = [
+  { id: 'model', label: '模型与提示词' },
+  { id: 'group', label: '群聊与范围' },
+  { id: 'permissions', label: '权限与工具' },
+  { id: 'advanced', label: '高级设置' },
+]
+
+const PLATFORM_LABELS = {
+  ntqq: 'NTQQ',
+  qq: 'QQ 官方机器人',
+  qqguild: 'QQ 频道',
+}
+
+const stack = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 12, minWidth: 0 }
 const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }
-const mutedStyle = { fontSize: 12, lineHeight: 1.5, overflowWrap: 'anywhere' }
-const errorStyle = { color: 'rgb(239 68 68)', fontSize: 12, overflowWrap: 'anywhere' }
+const mutedStyle = { fontSize: 12, lineHeight: 1.55, overflowWrap: 'anywhere', margin: 0 }
+const errorStyle = { color: 'rgb(239 68 68)', fontSize: 12, overflowWrap: 'anywhere', margin: 0 }
 const nowrapBtn = { flexShrink: 0, whiteSpace: 'nowrap' }
 
 function shortDescription(text) {
   if (typeof text !== 'string') return ''
   const first = text.split(/[。！？\n]/)[0].trim()
   return first.length > 18 ? `${first.slice(0, 18)}…` : first
+}
+
+function schemaDefault(schema, path) {
+  if (!schema || typeof schema !== 'object') return undefined
+  const refs = schema.refs
+  if (!refs || typeof schema.uid === 'undefined') return undefined
+  let node = refs[schema.uid]
+  for (const key of path) {
+    if (!node) return undefined
+    if (node.type === 'union' && Array.isArray(node.list)) {
+      const objUid = node.list.find(uid => refs[uid]?.type === 'object')
+      node = objUid !== undefined ? refs[objUid] : undefined
+    }
+    if (!node?.dict || !(key in node.dict)) return undefined
+    node = refs[node.dict[key]]
+  }
+  return node?.meta?.default
 }
 
 function useAvailableTools() {
@@ -97,137 +145,16 @@ function useAvailableTools() {
         }))
         setTools(merged)
       },
-      () => {
-        // Harness may be disabled while editing settings: keep the built-in list.
-      },
+      () => {},
     )
     return () => { alive = false }
   }, [ctx])
   return tools
 }
 
-function toolOptionLabel(item) {
-  const defaultText = POLICY_LABELS[item.defaultPolicy] || item.defaultPolicy
-  return `${item.label}（${item.name} · 默认${defaultText}）`
-}
-
-function PoliciesField({ value, onChange, error }) {
-  const tools = useAvailableTools()
-  const current = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
-  const entries = Object.entries(current)
-  const byName = new Map(tools.map(item => [item.name, item]))
-
-  const availableToAdd = tools.filter(item => !(item.name in current))
-
-  const updatePolicy = (name, policy) => {
-    onChange({ ...current, [name]: policy })
-  }
-
-  const renameTool = (from, to) => {
-    if (!to || to === from || to in current) return
-    onChange(Object.fromEntries(entries.map(([key, val]) => [key === from ? to : key, val])))
-  }
-
-  const removeTool = (name) => {
-    onChange(Object.fromEntries(entries.filter(([key]) => key !== name)))
-  }
-
-  const addTool = () => {
-    const next = availableToAdd[0]
-    if (!next) return
-    const nextPolicy = next.defaultPolicy === 'ask' ? 'allow' : 'ask'
-    onChange({ ...current, [next.name]: nextPolicy })
-  }
-
-  return h('div', { style: stack },
-    entries.length === 0 && h('span', { className: 'text-theme-muted', style: mutedStyle },
-      '未设置单个工具覆盖规则，全部工具遵循上方的全局默认策略。'),
-    entries.map(([name, policy]) => {
-      const options = tools
-        .filter(item => item.name === name || !(item.name in current))
-        .map(item => ({ value: item.name, label: toolOptionLabel(item) }))
-      if (!byName.has(name)) {
-        options.unshift({ value: name, label: `${name}（扩展工具）` })
-      }
-      return h('div', { key: name, style: row },
-        h('div', { style: { flex: '1 1 220px', minWidth: 0 } },
-          h(SelectInput, {
-            value: name,
-            options,
-            onChange: next => renameTool(name, next),
-          }),
-        ),
-        h('div', { style: { flex: '0 0 124px' } },
-          h(SelectInput, {
-            value: policy,
-            options: POLICY_OPTIONS,
-            onChange: next => updatePolicy(name, next),
-          }),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'btn-glass text-xs text-red-500',
-          style: nowrapBtn,
-          onClick: () => removeTool(name),
-          'aria-label': `恢复 ${name} 为默认策略`,
-        }, '删除'),
-      )
-    }),
-    h('div', { style: row },
-      h('button', {
-        type: 'button',
-        className: 'btn-glass text-sm',
-        style: nowrapBtn,
-        disabled: availableToAdd.length === 0,
-        onClick: addTool,
-      }, availableToAdd.length === 0 ? '已全部配置' : '添加工具规则'),
-    ),
-    error && h('span', { style: errorStyle }, error),
-  )
-}
-
-function ReadonlyDirsField({ value, onChange, error }) {
-  const dirs = Array.isArray(value) ? value : []
-  const update = (index, next) => onChange(dirs.map((item, i) => (i === index ? next : item)))
-  const remove = index => onChange(dirs.filter((_, i) => i !== index))
-  const add = () => onChange([...dirs, ''])
-
-  return h('div', { style: stack },
-    dirs.length === 0 && h('span', { className: 'text-theme-muted', style: mutedStyle },
-      '未配置额外只读目录（AI 始终可读写自己的开发区，并可只读查看 plugin-sdk 类型声明）。'),
-    dirs.map((dir, index) => h('div', { key: index, style: row },
-      h('div', { style: { flex: '1 1 220px', minWidth: 0 } },
-        h(PathInput, {
-          value: dir ?? '',
-          select: 'directory',
-          placeholder: '选择或输入目录绝对路径',
-          title: '选择只读目录',
-          onChange: next => update(index, next),
-        }),
-      ),
-      h('button', {
-        type: 'button',
-        className: 'btn-glass text-xs text-red-500',
-        style: nowrapBtn,
-        onClick: () => remove(index),
-      }, '删除'),
-    )),
-    h('div', { style: row },
-      h('button', {
-        type: 'button',
-        className: 'btn-glass text-sm',
-        style: nowrapBtn,
-        onClick: add,
-      }, '添加只读目录'),
-    ),
-    error && h('span', { style: errorStyle }, error),
-  )
-}
-
 function useOwnersCount() {
   const ctx = usePluginContext()
   const [count, setCount] = useState(null)
-
   useEffect(() => {
     let alive = true
     ctx.api('/api/harness/status').then(
@@ -238,156 +165,7 @@ function useOwnersCount() {
     )
     return () => { alive = false }
   }, [ctx])
-
   return count
-}
-
-function OwnerOnlyField({ value, onChange }) {
-  const ownersCount = useOwnersCount()
-  const checked = value !== false
-  return h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'flex-end' } },
-    h('span', { className: 'text-theme-muted', style: mutedStyle },
-      ownersCount === 0 ? '尚未配置，' : ownersCount > 0 ? `已配置 ${ownersCount} 位，` : '',
-      h('a', {
-        href: '#commands',
-        className: 'text-pink-500 underline underline-offset-2',
-      }, '设置主人'),
-    ),
-    h('input', {
-      type: 'checkbox',
-      className: 'switch-toggle',
-      checked,
-      onChange: event => onChange(event.target.checked),
-    }),
-  )
-}
-
-function DangerConfirmDialog({ onCancel, onConfirm }) {
-  const ctx = usePluginContext()
-  const titleId = useId()
-
-  useEffect(() => {
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        onCancel()
-      }
-    }
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      document.body.style.overflow = prevOverflow
-    }
-  }, [onCancel])
-
-  return createPortal(
-    h('div', {
-      'data-plugin-ui': ctx.plugin.name,
-      style: {
-        position: 'fixed',
-        inset: 0,
-        zIndex: 10000,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: 16,
-        background: 'rgba(0, 0, 0, 0.45)',
-        WebkitBackdropFilter: 'blur(4px)',
-        backdropFilter: 'blur(4px)',
-      },
-      onMouseDown: (event) => {
-        if (event.target === event.currentTarget) onCancel()
-      },
-    },
-      h('div', {
-        role: 'alertdialog',
-        'aria-modal': true,
-        'aria-labelledby': titleId,
-        className: 'card glass-thick',
-        style: {
-          width: 460,
-          maxWidth: '100%',
-          display: 'grid',
-          gap: 16,
-          padding: 20,
-          border: '1px solid rgba(239, 68, 68, 0.45)',
-        },
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
-          h(Icon, { name: 'alert-triangle', size: 22, className: 'text-red-500' }),
-          h('h3', { id: titleId, className: 'text-base font-semibold text-red-500', style: { margin: 0 } }, '高危操作警告：确认关闭只读限制？'),
-        ),
-        h('div', { className: 'text-sm text-theme-secondary', style: { display: 'grid', gap: 8, lineHeight: 1.65 } },
-          h('p', { style: { margin: 0 } }, '关闭「非主人仅允许调用只读工具」相当危险！'),
-          h('p', { style: { margin: 0 } }, '当「仅响应主人消息」关闭时，任意非主人用户都可以驱动 AI 读写文件、执行命令、安装依赖、修改插件配置，甚至编写并部署任意代码到 Bot 进程中运行。'),
-          h('p', { style: { margin: 0, color: 'rgb(239 68 68)', fontWeight: 500 } }, '插件与 Bot 拥有同等权限，极易导致服务器被控、API Key 与账号信息泄露或数据破坏。强烈建议保持此开关开启。'),
-        ),
-        h('div', { style: { ...row, justifyContent: 'flex-end', marginTop: 4 } },
-          h('button', {
-            type: 'button',
-            className: 'btn-primary text-sm',
-            style: nowrapBtn,
-            autoFocus: true,
-            onClick: onCancel,
-          }, '保持开启（推荐）'),
-          h('button', {
-            type: 'button',
-            className: 'btn-glass text-sm text-red-500',
-            style: nowrapBtn,
-            onClick: onConfirm,
-          }, '已知晓风险，确认关闭'),
-        ),
-      ),
-    ),
-    document.body,
-  )
-}
-
-function NonOwnerReadonlyField({ value, onChange }) {
-  const config = usePluginConfig()
-  const ownerOnly = config.value?.ownerOnly !== false
-  const checked = value !== false
-  const [confirming, setConfirming] = useState(false)
-
-  const handleToggle = (event) => {
-    const next = event.target.checked
-    if (!next && checked) {
-      setConfirming(true)
-      return
-    }
-    onChange(true)
-  }
-
-  return h(Fragment, null,
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', justifyContent: 'flex-end' } },
-      !checked
-        ? h('span', { style: { ...errorStyle, fontWeight: 500 } }, '高危：允许非主人调用写/执行工具')
-        : h('span', { className: 'text-theme-muted', style: mutedStyle },
-          ownerOnly ? '允许非主人时生效' : '已生效：非主人仅限只读'),
-      h('input', {
-        type: 'checkbox',
-        className: 'switch-toggle',
-        checked,
-        onChange: handleToggle,
-      }),
-    ),
-    confirming && h(DangerConfirmDialog, {
-      onCancel: () => setConfirming(false),
-      onConfirm: () => {
-        setConfirming(false)
-        onChange(false)
-      },
-    }),
-  )
-}
-
-const PLATFORM_LABELS = {
-  ntqq: 'NTQQ',
-  qq: 'QQ 官方机器人',
-  qqguild: 'QQ 频道',
 }
 
 function fallbackCleanScope(scope) {
@@ -411,6 +189,14 @@ function fallbackCleanScope(scope) {
 }
 
 const cleanScope = scope => (typeof webuiSdk.cleanScope === 'function' ? webuiSdk.cleanScope(scope) : fallbackCleanScope(scope))
+
+function scopeHasAllowedGuilds(scope) {
+  const cleaned = cleanScope(scope)
+  if (!cleaned) return false
+  if (cleaned.guilds?.mode === 'allow' && cleaned.guilds.ids?.length > 0) return true
+  if (Array.isArray(cleaned.rules)) return cleaned.rules.some(scopeHasAllowedGuilds)
+  return false
+}
 
 function summarizeScope(scope) {
   const cleaned = cleanScope(scope)
@@ -437,200 +223,261 @@ function summarizeScope(scope) {
   return parts.join(' · ') || '全部范围'
 }
 
-function ScopeSection() {
-  const ctx = usePluginContext()
-  const HostScopeEditor = webuiSdk.ScopeEditor
-  const [entryId, setEntryId] = useState(null)
-  const [savedScope, setSavedScope] = useState(undefined)
-  const [draft, setDraft] = useState(undefined)
-  const [loading, setLoading] = useState(true)
-  const [saving, setSaving] = useState(false)
-  const [loadError, setLoadError] = useState('')
+function SectionCard({ title, description, children }) {
+  return h('section', {
+    className: 'rounded-xl border border-theme-divider',
+    style: { padding: 'clamp(14px, 3vw, 18px)', display: 'grid', gap: 14, minWidth: 0 },
+  },
+    h('div', { style: { display: 'grid', gap: 3 } },
+      h('h4', { className: 'text-sm font-semibold text-theme', style: { margin: 0 } }, title),
+      description && h('p', { className: 'text-theme-muted', style: mutedStyle }, description),
+    ),
+    children,
+  )
+}
 
-  useEffect(() => {
-    let alive = true
-    ctx.api('/api/plugins').then(
-      (pluginsList) => {
-        if (!alive) return
-        const list = Array.isArray(pluginsList) ? pluginsList : []
-        const entry = list.find(item => item?.name === ctx.plugin.name)
-        if (!entry) {
-          setLoadError('未找到当前插件实例')
-        } else {
-          setEntryId(entry.id)
-          setSavedScope(entry.scope || undefined)
-          setDraft(entry.scope || undefined)
-        }
-        setLoading(false)
-      },
-      (error) => {
-        if (!alive) return
-        setLoadError(error instanceof Error ? error.message : String(error))
-        setLoading(false)
-      },
-    )
-    return () => { alive = false }
-  }, [ctx])
-
-  const cleanedDraft = cleanScope(draft)
-  const cleanedSaved = cleanScope(savedScope)
-  const dirty = JSON.stringify(cleanedDraft ?? null) !== JSON.stringify(cleanedSaved ?? null)
-
-  const saveScope = async () => {
-    if (!entryId || saving) return
-    setSaving(true)
-    try {
-      const updated = await ctx.api(`/api/plugins/${encodeURIComponent(entryId)}/scope`, {
-        method: 'PUT',
-        body: { scope: cleanedDraft ?? null },
-      })
-      const next = updated?.scope || cleanedDraft
-      setSavedScope(next || undefined)
-      setDraft(next || undefined)
-      ctx.toast('生效范围已保存并立即生效', 'success')
-    } catch (error) {
-      ctx.toast(error instanceof Error ? error.message : '保存生效范围失败', 'error')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return h('div', { className: 'card p-4 sm:p-6 mb-4' },
-    h('details', { className: 'group' },
-      h('summary', {
-        className: 'flex items-center justify-between gap-3 list-none cursor-pointer [&::-webkit-details-marker]:hidden',
-      },
-        h('div', { className: 'flex items-center gap-2 min-w-0' },
-          h(Icon, { name: 'sliders', size: 17, className: 'text-pink-500 flex-shrink-0' }),
-          h('span', { className: 'text-sm font-semibold text-theme' }, '生效范围（过滤器）'),
-          dirty && h('span', { className: 'text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400' }, '未保存'),
-        ),
-        h('span', { className: 'text-xs text-theme-muted truncate' },
-          loading ? '加载中…' : loadError ? '加载失败' : summarizeScope(draft)),
-      ),
-      h('div', { style: { marginTop: 16, display: 'flex', flexDirection: 'column', gap: 16 } },
-        h('p', { className: 'text-xs text-theme-muted', style: { margin: 0, lineHeight: 1.65 } },
-          '范围外的消息、事件与指令不会分发给 Harness。支持单条规则或多规则组 AND / OR 组合，保存后立即生效，无需重启。'),
-        loadError && h('p', { style: errorStyle }, loadError),
-        !loading && !loadError && (HostScopeEditor
-          ? h(Fragment, null,
-              h(HostScopeEditor, { value: draft, onChange: setDraft }),
-              h('div', { style: { ...row, justifyContent: 'flex-end', paddingTop: 4 } },
-                cleanedDraft && h('button', {
-                  type: 'button',
-                  className: 'btn-glass text-xs',
-                  style: nowrapBtn,
-                  disabled: saving,
-                  onClick: () => setDraft(undefined),
-                }, '重置为全部'),
-                h('button', {
-                  type: 'button',
-                  className: dirty ? 'btn-primary text-sm' : 'btn-glass text-sm',
-                  style: nowrapBtn,
-                  disabled: !dirty || saving,
-                  onClick: saveScope,
-                }, saving ? '保存中…' : '保存生效范围'),
-              ),
-            )
-          : h('p', { className: 'text-xs text-theme-muted', style: { margin: 0 } },
-              '当前 LLBot 版本暂未导出内嵌过滤器组件，请升级本体或在',
-              h('a', { href: '#plugins', className: 'text-pink-500 underline underline-offset-2 mx-1' }, '插件页'),
-              '配置 Harness 的生效范围。')),
-      ),
+function SwitchRow({ label, hint, checked, onChange, extra }) {
+  return h('div', {
+    style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 14, minWidth: 0 },
+  },
+    h('div', { style: { display: 'grid', gap: 2, minWidth: 0, flex: 1 } },
+      h('span', { className: 'text-sm font-medium text-theme' }, label),
+      hint && h('span', { className: 'text-theme-muted', style: mutedStyle }, hint),
+    ),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 } },
+      extra,
+      h('input', {
+        type: 'checkbox',
+        className: 'switch-toggle',
+        checked: !!checked,
+        onChange: event => onChange(event.target.checked),
+      }),
     ),
   )
 }
 
-function HarnessPage() {
-  const ownersCount = useOwnersCount()
-  const config = usePluginConfig()
-  const ownerOnly = config.value?.ownerOnly !== false
+function NumberField({ label, hint, value, onChange, min = 0, max, step = 1, error }) {
+  return h('label', { style: { display: 'grid', gap: 5, minWidth: 0 } },
+    h('span', { className: 'text-xs font-medium text-theme-secondary' }, label),
+    h('input', {
+      type: 'number',
+      className: `input-field text-sm${error ? ' border-red-400' : ''}`,
+      value: Number.isFinite(value) ? value : 0,
+      min,
+      ...(max !== undefined ? { max } : {}),
+      step,
+      onChange: event => {
+        const num = Number(event.target.value)
+        if (Number.isFinite(num)) onChange(num)
+      },
+    }),
+    hint && h('span', { className: 'text-theme-muted', style: mutedStyle }, hint),
+    error && h('span', { style: errorStyle }, error),
+  )
+}
 
-  return h(Fragment, null,
-    ownersCount === 0 && ownerOnly && h(StatusNotice, null,
-      '还没有配置机器人主人，Harness 目前不会响应任何消息。请先',
-      h('a', { href: '#commands', className: 'text-pink-500 underline underline-offset-2' }, '设置主人'),
-      '（NTQQ 填 QQ 号，QQ 官方机器人填用户 OpenID），或关闭下方的「仅响应主人消息」。',
+function DangerConfirmDialog({ onCancel, onConfirm }) {
+  const ctx = usePluginContext()
+  const titleId = useId()
+
+  useEffect(() => {
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = prevOverflow }
+  }, [])
+
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onCancel()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [onCancel])
+
+  return createPortal(
+    h('div', {
+      'data-plugin-ui': ctx.plugin.name,
+      style: {
+        position: 'fixed', inset: 0, zIndex: 10000,
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        padding: 16, background: 'rgba(0, 0, 0, 0.45)',
+        WebkitBackdropFilter: 'blur(4px)', backdropFilter: 'blur(4px)',
+      },
+      onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel() },
+    },
+      h('div', {
+        role: 'alertdialog', 'aria-modal': true, 'aria-labelledby': titleId,
+        className: 'card glass-thick',
+        style: { width: 460, maxWidth: '100%', display: 'grid', gap: 16, padding: 20, border: '1px solid rgba(239, 68, 68, 0.45)' },
+      },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+          h(Icon, { name: 'alert-triangle', size: 22, className: 'text-red-500' }),
+          h('h3', { id: titleId, className: 'text-base font-semibold text-red-500', style: { margin: 0 } }, '高危操作警告：确认关闭只读限制？'),
+        ),
+        h('div', { className: 'text-sm text-theme-secondary', style: { display: 'grid', gap: 8, lineHeight: 1.65 } },
+          h('p', { style: { margin: 0 } }, '关闭非主人仅允许调用只读工具相当危险。'),
+          h('p', { style: { margin: 0 } }, '在关闭仅响应主人消息的情况下，任意非主人用户都可以驱动 AI 读写文件、执行命令、安装依赖、修改插件配置，甚至编写并部署任意代码到 Bot 进程运行。'),
+          h('p', { style: { margin: 0, color: 'rgb(239 68 68)', fontWeight: 500 } }, '插件与 Bot 拥有同等权限，极易导致服务器被控或数据泄露，强烈建议保持开启。'),
+        ),
+        h('div', { style: { ...row, justifyContent: 'flex-end', marginTop: 4 } },
+          h('button', { type: 'button', className: 'btn-primary text-sm', style: nowrapBtn, autoFocus: true, onClick: onCancel }, '保持开启（推荐）'),
+          h('button', { type: 'button', className: 'btn-glass text-sm text-red-500', style: nowrapBtn, onClick: onConfirm }, '已知晓风险，确认关闭'),
+        ),
+      ),
     ),
-    h(ScopeSection),
-    h(SchemaSettings),
+    document.body,
+  )
+}
+
+function toolOptionLabel(item) {
+  const defaultText = POLICY_LABELS[item.defaultPolicy] || item.defaultPolicy
+  return `${item.label}（${item.name} · 默认${defaultText}）`
+}
+
+function PoliciesField({ value, onChange, error }) {
+  const tools = useAvailableTools()
+  const current = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
+  const entries = Object.entries(current)
+  const byName = new Map(tools.map(item => [item.name, item]))
+  const availableToAdd = tools.filter(item => !(item.name in current))
+
+  const updatePolicy = (name, policy) => onChange({ ...current, [name]: policy })
+  const renameTool = (from, to) => {
+    if (!to || to === from || to in current) return
+    onChange(Object.fromEntries(entries.map(([key, val]) => [key === from ? to : key, val])))
+  }
+  const removeTool = (name) => onChange(Object.fromEntries(entries.filter(([key]) => key !== name)))
+  const addTool = () => {
+    const next = availableToAdd[0]
+    if (!next) return
+    onChange({ ...current, [next.name]: next.defaultPolicy === 'ask' ? 'allow' : 'ask' })
+  }
+
+  return h('div', { style: stack },
+    entries.length === 0 && h('span', { className: 'text-theme-muted', style: mutedStyle },
+      '未设置单个工具覆盖规则，全部工具遵循上方的全局默认策略。'),
+    entries.map(([name, policy]) => {
+      const options = tools
+        .filter(item => item.name === name || !(item.name in current))
+        .map(item => ({ value: item.name, label: toolOptionLabel(item) }))
+      if (!byName.has(name)) options.unshift({ value: name, label: `${name}（扩展工具）` })
+      return h('div', { key: name, style: row },
+        h('div', { style: { flex: '1 1 220px', minWidth: 0 } },
+          h(SelectInput, { value: name, options, onChange: next => renameTool(name, next) }),
+        ),
+        h('div', { style: { flex: '0 0 124px' } },
+          h(SelectInput, { value: policy, options: POLICY_OPTIONS, onChange: next => updatePolicy(name, next) }),
+        ),
+        h('button', {
+          type: 'button', className: 'btn-glass text-xs text-red-500', style: nowrapBtn,
+          onClick: () => removeTool(name), 'aria-label': `恢复 ${name} 为默认策略`,
+        }, '删除'),
+      )
+    }),
+    h('div', { style: row },
+      h('button', {
+        type: 'button', className: 'btn-glass text-sm', style: nowrapBtn,
+        disabled: availableToAdd.length === 0, onClick: addTool,
+      }, availableToAdd.length === 0 ? '已全部配置' : '添加工具规则'),
+    ),
+    error && h('span', { style: errorStyle }, error),
   )
 }
 
 function ToolListField({ value, onChange, error }) {
   const allTools = useAvailableTools()
-  // Read-only tools are already allowed for non-owners; list non-readonly tools as selectable choices.
-  const writeTools = allTools.filter(item => !item.readonly)
+  // Exclude read-only tools (already allowed) and hardcoded owner-only tools (would never apply to non-owners).
+  const selectableTools = allTools.filter(item => !item.readonly && !STRICT_OWNER_ONLY_TOOLS.has(item.name))
   const byName = new Map(allTools.map(item => [item.name, item]))
-  const selected = Array.isArray(value) ? value.filter(item => typeof item === 'string' && item.trim()) : []
+  const selected = Array.isArray(value)
+    ? value.filter(item => typeof item === 'string' && item.trim() && !STRICT_OWNER_ONLY_TOOLS.has(item))
+    : []
   const selectedSet = new Set(selected)
-  const availableToAdd = writeTools.filter(item => !selectedSet.has(item.name))
+  const availableToAdd = selectableTools.filter(item => !selectedSet.has(item.name))
 
   const replaceAt = (index, nextName) => {
     if (!nextName || (selectedSet.has(nextName) && selected[index] !== nextName)) return
     onChange(selected.map((item, i) => (i === index ? nextName : item)))
   }
-
   const removeAt = index => onChange(selected.filter((_, i) => i !== index))
-
   const addOne = () => {
     const next = availableToAdd[0]
     if (!next) return
     onChange([...selected, next.name])
   }
 
-  const labelOf = (item) => `${item.label}（${item.name}）`
-
   return h('div', { style: stack },
     selected.length === 0 && h('span', { className: 'text-theme-muted', style: mutedStyle },
-      '未额外开放任何非只读工具（只读工具默认已允许；若同时开启「群聊仅开放只读工具」，群内仍仅限只读）。'),
+      '未额外开放任何非只读工具，非主人仅可使用只读工具。'),
     selected.map((name, index) => {
-      const options = writeTools
+      const options = selectableTools
         .filter(item => item.name === name || !selectedSet.has(item.name))
-        .map(item => ({ value: item.name, label: labelOf(item) }))
+        .map(item => ({ value: item.name, label: `${item.label}（${item.name}）` }))
       if (!options.some(opt => opt.value === name)) {
         const known = byName.get(name)
         options.unshift({ value: name, label: known ? `${known.label}（${name}）` : `${name}（扩展工具）` })
       }
       return h('div', { key: `${name}-${index}`, style: row },
         h('div', { style: { flex: '1 1 220px', minWidth: 0 } },
-          h(SelectInput, {
-            value: name,
-            options,
-            onChange: next => replaceAt(index, next),
-          }),
+          h(SelectInput, { value: name, options, onChange: next => replaceAt(index, next) }),
         ),
         h('button', {
-          type: 'button',
-          className: 'btn-glass text-xs text-red-500',
-          style: nowrapBtn,
-          onClick: () => removeAt(index),
-          'aria-label': `移除 ${name}`,
+          type: 'button', className: 'btn-glass text-xs text-red-500', style: nowrapBtn,
+          onClick: () => removeAt(index), 'aria-label': `移除 ${name}`,
         }, '删除'),
       )
     }),
     h('div', { style: row },
       h('button', {
-        type: 'button',
-        className: 'btn-glass text-sm',
-        style: nowrapBtn,
-        disabled: availableToAdd.length === 0,
-        onClick: addOne,
+        type: 'button', className: 'btn-glass text-sm', style: nowrapBtn,
+        disabled: availableToAdd.length === 0, onClick: addOne,
       }, availableToAdd.length === 0 ? '已全部添加' : '添加允许的工具'),
     ),
     error && h('span', { style: errorStyle }, error),
   )
 }
 
-function SystemPromptField({ value, onChange, meta, error }) {
+function ReadonlyDirsField({ value, onChange, error }) {
+  const dirs = Array.isArray(value) ? value : []
+  const update = (index, next) => onChange(dirs.map((item, i) => (i === index ? next : item)))
+  const remove = index => onChange(dirs.filter((_, i) => i !== index))
+  const add = () => onChange([...dirs, ''])
+
+  return h('div', { style: stack },
+    dirs.length === 0 && h('span', { className: 'text-theme-muted', style: mutedStyle },
+      '未配置额外只读目录（AI 始终可读写自己的开发区，并可只读查看 plugin-sdk 类型声明）。'),
+    dirs.map((dir, index) => h('div', { key: index, style: row },
+      h('div', { style: { flex: '1 1 220px', minWidth: 0 } },
+        h(PathInput, {
+          value: dir ?? '', select: 'directory',
+          placeholder: '选择或输入目录绝对路径', title: '选择只读目录',
+          onChange: next => update(index, next),
+        }),
+      ),
+      h('button', {
+        type: 'button', className: 'btn-glass text-xs text-red-500', style: nowrapBtn,
+        onClick: () => remove(index),
+      }, '删除'),
+    )),
+    h('div', { style: row },
+      h('button', { type: 'button', className: 'btn-glass text-sm', style: nowrapBtn, onClick: add }, '添加只读目录'),
+    ),
+    error && h('span', { style: errorStyle }, error),
+  )
+}
+
+function SystemPromptEditor({ value, onChange, defaultPrompt, error }) {
   const ctx = usePluginContext()
-  const defaultPrompt = typeof meta?.default === 'string' ? meta.default : ''
+  const [expanded, setExpanded] = useState(false)
   const [migrated, setMigrated] = useState(false)
   const checkedRef = useRef(false)
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
 
-  // Schema forms prefill missing fields with meta.default, so check once on mount for legacy `persona` migration.
   useEffect(() => {
     if (checkedRef.current) return
     checkedRef.current = true
@@ -642,6 +489,7 @@ function SystemPromptField({ value, onChange, meta, error }) {
         if (!alive) return
         if (data?.migratedFromPersona && typeof data.template === 'string' && data.template.trim()) {
           setMigrated(true)
+          setExpanded(true)
           onChangeRef.current(data.template)
         }
       },
@@ -651,77 +499,606 @@ function SystemPromptField({ value, onChange, meta, error }) {
   }, [ctx, defaultPrompt, value])
 
   const text = value === undefined ? defaultPrompt : String(value)
-  const isDefault = text.trim() === defaultPrompt.trim()
+  const isDefault = !text.trim() || text.trim() === defaultPrompt.trim()
 
-  return h('div', { style: stack },
-    h('textarea', {
-      value: text,
-      rows: 14,
-      onChange: (event) => {
-        if (migrated) setMigrated(false)
-        onChange(event.target.value)
-      },
-      className: `input-field resize-y${error ? ' border-red-400 focus:ring-red-500' : ''}`,
-      style: { minHeight: '300px', lineHeight: 1.55 },
-      placeholder: defaultPrompt,
-    }),
+  return h(SectionCard, {
+    title: '系统提示词',
+    description: isDefault
+      ? `当前使用默认内置提示词（约 ${defaultPrompt.length} 字），需要调整语气或补充规则时再展开编辑`
+      : `已自定义提示词（${text.trim().length} 字），支持 {{workspace}} 和 {{readonlyDirs}} 占位符`,
+  },
     h('div', { style: { ...row, justifyContent: 'space-between' } },
-      h('span', { className: 'text-theme-muted', style: mutedStyle },
-        migrated
-          ? '已自动带入原「人设与补充提示词」并合并到末尾，直接修改后点击保存即可。'
-          : text.trim()
-            ? '支持占位符 {{workspace}}（开发区路径）、{{readonlyDirs}}（只读目录），保存后立即生效。'
-            : '当前为空，保存后将自动恢复默认内置提示词。'),
+      h('button', {
+        type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+        onClick: () => setExpanded(prev => !prev),
+      }, expanded ? '收起提示词' : '展开编辑提示词'),
       defaultPrompt && !isDefault && h('button', {
-        type: 'button',
-        className: 'btn-glass text-xs',
-        style: nowrapBtn,
-        onClick: () => {
-          setMigrated(false)
-          onChange(defaultPrompt)
-        },
+        type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+        onClick: () => { setMigrated(false); onChange(defaultPrompt) },
       }, '恢复默认提示词'),
     ),
-    error && h('span', { style: errorStyle }, error),
+    expanded && h('div', { style: stack },
+      h('textarea', {
+        value: text,
+        rows: 14,
+        onChange: event => { if (migrated) setMigrated(false); onChange(event.target.value) },
+        className: `input-field resize-y${error ? ' border-red-400 focus:ring-red-500' : ''}`,
+        style: { minHeight: '280px', lineHeight: 1.55 },
+        placeholder: defaultPrompt,
+      }),
+      h('span', { className: 'text-theme-muted', style: mutedStyle },
+        migrated
+          ? '已自动带入原人设提示词并合并到末尾，修改后点击底部保存即可。'
+          : text.trim()
+            ? '支持占位符 {{workspace}}（开发区路径）和 {{readonlyDirs}}（只读目录），保存后立即生效。'
+            : '当前为空，保存后将自动恢复默认内置提示词。'),
+      error && h('span', { style: errorStyle }, error),
+    ),
   )
 }
 
-function MutePromptField({ value, onChange, meta, error }) {
-  const defaultPrompt = typeof meta?.default === 'string' ? meta.default : ''
-  // Show the built-in default text when the saved config predates the prompt field (value === undefined)
-  const text = value === undefined ? defaultPrompt : String(value)
-  const isDefault = text.trim() === defaultPrompt.trim()
+function HarnessPage() {
+  const ctx = usePluginContext()
+  const plugin = usePluginStatus()
+  const ownersCount = useOwnersCount()
+  const config = usePluginConfig()
+  const HostScopeEditor = webuiSdk.ScopeEditor
 
-  return h('div', { style: stack },
-    h('textarea', {
-      value: text,
-      rows: 7,
-      onChange: event => onChange(event.target.value),
-      className: `input-field resize-y${error ? ' border-red-400 focus:ring-red-500' : ''}`,
-      style: { minHeight: '160px', lineHeight: 1.55 },
-      placeholder: defaultPrompt,
-    }),
-    h('div', { style: { ...row, justifyContent: 'space-between' } },
-      h('span', { className: 'text-theme-muted', style: mutedStyle },
-        text.trim() ? '直接在上方修改判定规则，保存后立即生效。' : '当前为空，保存后将自动使用默认严格规则。'),
-      defaultPrompt && !isDefault && h('button', {
-        type: 'button',
-        className: 'btn-glass text-xs',
-        style: nowrapBtn,
-        onClick: () => onChange(defaultPrompt),
-      }, '恢复默认规则'),
+  const [tab, setTab] = useState('model')
+  const [confirmDanger, setConfirmDanger] = useState(false)
+  const [mutePromptOpen, setMutePromptOpen] = useState(false)
+  const [limitsOpen, setLimitsOpen] = useState(false)
+
+  // Scope state merged into the unified save flow
+  const [entryId, setEntryId] = useState(null)
+  const [savedScope, setSavedScope] = useState(undefined)
+  const [scopeDraft, setScopeDraft] = useState(undefined)
+  const [scopeLoading, setScopeLoading] = useState(true)
+  const [scopeError, setScopeError] = useState('')
+  const [savingAll, setSavingAll] = useState(false)
+
+  // Track initial config JSON to detect dirty state accurately
+  const [savedConfigSnap, setSavedConfigSnap] = useState(null)
+
+  useEffect(() => {
+    if (config.value !== null && savedConfigSnap === null) {
+      setSavedConfigSnap(JSON.stringify(config.value))
+    }
+  }, [config.value, savedConfigSnap])
+
+  useEffect(() => {
+    let alive = true
+    ctx.api('/api/plugins').then(
+      (pluginsList) => {
+        if (!alive) return
+        const list = Array.isArray(pluginsList) ? pluginsList : []
+        const entry = list.find(item => item?.name === ctx.plugin.name)
+        if (!entry) {
+          setScopeError('未找到当前插件实例')
+        } else {
+          setEntryId(entry.id)
+          setSavedScope(entry.scope || undefined)
+          setScopeDraft(entry.scope || undefined)
+        }
+        setScopeLoading(false)
+      },
+      (error) => {
+        if (!alive) return
+        setScopeError(error instanceof Error ? error.message : String(error))
+        setScopeLoading(false)
+      },
+    )
+    return () => { alive = false }
+  }, [ctx])
+
+  const value = config.value
+  const defaultSystemPrompt = useMemo(() => String(schemaDefault(config.schema, ['systemPrompt']) ?? ''), [config.schema])
+  const defaultMutePrompt = useMemo(() => String(schemaDefault(config.schema, ['muteMeaningless', 'prompt']) ?? ''), [config.schema])
+
+  const cleanedScopeDraft = cleanScope(scopeDraft)
+  const cleanedScopeSaved = cleanScope(savedScope)
+  const scopeDirty = JSON.stringify(cleanedScopeDraft ?? null) !== JSON.stringify(cleanedScopeSaved ?? null)
+  const configDirty = value !== null && savedConfigSnap !== null && JSON.stringify(value) !== savedConfigSnap
+  const anyDirty = configDirty || scopeDirty
+
+  const patch = (partial) => {
+    if (!value) return
+    config.setValue({ ...value, ...partial })
+  }
+
+  const patchAdvanced = (partial) => {
+    if (!value) return
+    config.setValue({ ...value, advanced: { ...(value.advanced || {}), ...partial } })
+  }
+
+  const patchLimits = (partial) => {
+    if (!value) return
+    const adv = value.advanced || {}
+    config.setValue({
+      ...value,
+      advanced: { ...adv, limits: { ...(adv.limits || {}), ...partial } },
+    })
+  }
+
+  const saveAll = async () => {
+    if (!value || savingAll || config.saving) return
+    setSavingAll(true)
+    try {
+      let ok = true
+      if (configDirty || !scopeDirty) {
+        ok = await config.save(value, { message: scopeDirty ? undefined : '设置已保存' })
+        if (ok) setSavedConfigSnap(JSON.stringify(value))
+      }
+      if (ok && scopeDirty && entryId) {
+        const updated = await ctx.api(`/api/plugins/${encodeURIComponent(entryId)}/scope`, {
+          method: 'PUT',
+          body: { scope: cleanedScopeDraft ?? null },
+        })
+        const nextScope = updated?.scope || cleanedScopeDraft
+        setSavedScope(nextScope || undefined)
+        setScopeDraft(nextScope || undefined)
+        if (!configDirty) ctx.toast('生效范围已保存', 'success')
+      }
+    } catch (error) {
+      ctx.toast(error instanceof Error ? error.message : '保存失败', 'error')
+    } finally {
+      setSavingAll(false)
+    }
+  }
+
+  const ownerOnly = value ? value.ownerOnly !== false : true
+  const nonOwnerReadonly = value ? value.nonOwnerReadonly !== false : true
+  const allowGroups = value ? Boolean(value.allowGroups) : false
+  const adv = value?.advanced || {}
+  const limits = adv.limits || {}
+  const groupReadonly = adv.groupReadonly !== false
+  const proactiveConfig = value?.proactiveReply && typeof value.proactiveReply === 'object' ? value.proactiveReply : null
+  const groupContextOn = Boolean(value?.groupContext && typeof value.groupContext === 'object')
+  const muteConfig = value?.muteMeaningless && typeof value.muteMeaningless === 'object' ? value.muteMeaningless : null
+  const queueOn = adv.queueNotice !== false
+  const queueText = typeof adv.queueNotice === 'object' && adv.queueNotice !== null
+    ? String(adv.queueNotice.text ?? DEFAULT_QUEUE_NOTICE)
+    : DEFAULT_QUEUE_NOTICE
+  const hasGuildScopeConflict = !allowGroups && scopeHasAllowedGuilds(scopeDraft)
+  const nonOwnerExtraTools = Array.isArray(adv.nonOwnerAllowedTools)
+    ? adv.nonOwnerAllowedTools.filter(item => typeof item === 'string' && item.trim() && !STRICT_OWNER_ONLY_TOOLS.has(item))
+    : []
+  const hasGroupReadonlyConflict = !ownerOnly && nonOwnerReadonly && allowGroups && groupReadonly && nonOwnerExtraTools.length > 0
+
+  return h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
+    ownersCount === 0 && ownerOnly && h(StatusNotice, null,
+      '还没有配置机器人主人，Harness 目前不会响应任何消息。请先',
+      h('a', { href: '#commands', className: 'text-pink-500 underline underline-offset-2' }, '设置主人'),
+      '（NTQQ 填 QQ 号，QQ 官方机器人填用户 OpenID），或关闭权限与工具中的仅响应主人消息。',
     ),
-    error && h('span', { style: errorStyle }, error),
+
+    h('div', { className: 'card p-4 sm:p-6', style: { display: 'grid', gap: 18, minWidth: 0 } },
+      // Header
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 } },
+        plugin
+          ? h(PluginIcon, { plugin, className: 'w-11 h-11 sm:w-12 sm:h-12 rounded-xl', fill: 'gradient-primary-br text-white', size: 22 })
+          : h('div', { className: 'w-11 h-11 sm:w-12 sm:h-12 rounded-xl gradient-primary-br flex-shrink-0' }),
+        h('div', { style: { minWidth: 0, flex: 1 } },
+          h('h3', { className: 'text-base sm:text-lg font-semibold text-theme', style: { margin: 0 } }, 'Harness'),
+          h('p', { className: 'text-xs sm:text-sm text-theme-secondary', style: { margin: '2px 0 0' } },
+            '幸运莉莉娅 AI 助手设置，按模型、群聊、权限与高级选项分类管理。'),
+        ),
+      ),
+
+      // Tabs
+      h('div', {
+        role: 'tablist',
+        className: 'border-b border-theme-divider',
+        style: { display: 'flex', gap: 6, flexWrap: 'wrap', paddingBottom: 10 },
+      },
+        TABS.map(item => h('button', {
+          key: item.id,
+          type: 'button',
+          role: 'tab',
+          'aria-selected': tab === item.id,
+          onClick: () => setTab(item.id),
+          className: tab === item.id ? 'btn-primary text-xs sm:text-sm' : 'btn-glass text-xs sm:text-sm',
+          style: { ...nowrapBtn, padding: '6px 14px' },
+        }, item.label)),
+      ),
+
+      // Loading / error
+      config.error
+        ? h('p', { style: errorStyle }, `加载配置失败：${config.error}`)
+        : value === null
+          ? h('div', { className: 'text-sm text-theme-muted', style: { padding: '28px 0', textAlign: 'center' } }, '正在加载配置…')
+          : h(Fragment, null,
+              // Tab 1: Model & System Prompt
+              tab === 'model' && h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
+                h(SectionCard, {
+                  title: '模型配置',
+                  description: '选择 Harness 使用的 AI 服务、模型及推理思考等级',
+                },
+                  h(SchemaForm, {
+                    schema: config.schema,
+                    value,
+                    onChange: config.setValue,
+                    errors: config.errors,
+                    fields: ['model', 'reasoningEffort'],
+                    onClearSecret: config.clearSecret,
+                  }),
+                ),
+                h(SystemPromptEditor, {
+                  value: value.systemPrompt,
+                  defaultPrompt: defaultSystemPrompt,
+                  onChange: next => patch({ systemPrompt: next }),
+                  error: config.errors?.systemPrompt,
+                }),
+              ),
+
+              // Tab 2: Group & Scope
+              tab === 'group' && h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
+                h(SectionCard, {
+                  title: '群聊触发与行为',
+                  description: '控制 Harness 是否响应群内 @ 消息，以及群聊下的安全与上下文策略',
+                },
+                  h(SwitchRow, {
+                    label: '允许群聊触发（@ 机器人）',
+                    hint: '关闭时仅响应私聊消息',
+                    checked: allowGroups,
+                    onChange: next => patch({ allowGroups: next }),
+                  }),
+                  hasGuildScopeConflict && h('div', {
+                    className: 'rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                    style: { padding: '10px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 12 },
+                  },
+                    h('span', null, '你在下方生效范围中指定了放行群，但允许群聊触发当前处于关闭状态，群内不会响应消息。'),
+                    h('button', {
+                      type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                      onClick: () => patch({ allowGroups: true }),
+                    }, '立即开启群聊触发'),
+                  ),
+                  allowGroups && h('div', {
+                    className: 'border-t border-theme-divider',
+                    style: { paddingTop: 14, display: 'grid', gap: 14 },
+                  },
+                    h(SwitchRow, {
+                      label: '群聊仅开放只读工具',
+                      hint: '防范群消息提示注入，开启后群内只能查询和回答问题，修改或部署请私聊执行',
+                      checked: groupReadonly,
+                      onChange: next => patchAdvanced({ groupReadonly: next }),
+                    }),
+
+                    // Proactive reply without @bot
+                    h('div', { style: { display: 'grid', gap: 10 } },
+                      h(SwitchRow, {
+                        label: '无需 @ 主动发言',
+                        hint: '群聊中即使没有 @ 机器人，也按设定概率随机参与对话（跳过命令和正在执行任务的群）',
+                        checked: !!proactiveConfig,
+                        onChange: next => patch({
+                          proactiveReply: next
+                            ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
+                            : false,
+                        }),
+                      }),
+                      proactiveConfig && h('div', {
+                        className: 'rounded-lg bg-theme-item',
+                        style: { padding: '12px 14px', display: 'grid', gap: 12 },
+                      },
+                        h('label', { style: { display: 'grid', gap: 6 } },
+                          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                            h('span', { className: 'text-xs font-medium text-theme-secondary' }, '主动发言概率'),
+                            h('span', { className: 'text-xs font-semibold text-pink-500 font-mono' },
+                              `${Math.round((proactiveConfig.probability ?? DEFAULT_PROACTIVE_PROBABILITY) * 100)}%`),
+                          ),
+                          h('input', {
+                            type: 'range',
+                            min: 0.01,
+                            max: 1,
+                            step: 0.01,
+                            value: proactiveConfig.probability ?? DEFAULT_PROACTIVE_PROBABILITY,
+                            className: 'accent-pink-500',
+                            onChange: event => patch({
+                              proactiveReply: { ...proactiveConfig, probability: Number(event.target.value) },
+                            }),
+                          }),
+                        ),
+                        h('div', { style: { display: 'grid', gap: 5 } },
+                          h('span', { className: 'text-xs font-medium text-theme-secondary' }, '同群最小发言间隔（0 表示不限冷却）'),
+                          h(DurationInput, {
+                            value: proactiveConfig.cooldown ?? DEFAULT_PROACTIVE_COOLDOWN,
+                            onChange: cooldown => patch({
+                              proactiveReply: { ...proactiveConfig, cooldown },
+                            }),
+                          }),
+                        ),
+                      ),
+                    ),
+
+                    // Group context toggle + sub-option
+                    h('div', { style: { display: 'grid', gap: 10 } },
+                      h(SwitchRow, {
+                        label: '群聊非 @ 消息也进入上下文',
+                        hint: '缓存近期群聊普通消息，被 @ 提问时作为背景参考',
+                        checked: groupContextOn,
+                        onChange: next => patch({ groupContext: next ? { maxMessages: DEFAULT_GROUP_CONTEXT_MAX } : false }),
+                      }),
+                      groupContextOn && h('div', { className: 'rounded-lg bg-theme-item', style: { padding: '10px 12px' } },
+                        h(NumberField, {
+                          label: '每个群最多保留的近期非 @ 消息条数（0 表示不限）',
+                          value: value.groupContext?.maxMessages ?? DEFAULT_GROUP_CONTEXT_MAX,
+                          min: 0,
+                          onChange: maxMessages => patch({ groupContext: { maxMessages } }),
+                        }),
+                      ),
+                    ),
+
+                    // Meaningless message filter: only relevant when non-owners can talk in groups
+                    ownerOnly
+                      ? h('p', { className: 'text-theme-muted', style: mutedStyle },
+                          '当前处于仅响应主人消息模式，普通群成员不会被触发，因此已自动隐藏无意义群聊拦截设置。')
+                      : h('div', { style: { display: 'grid', gap: 10 } },
+                          h(SwitchRow, {
+                            label: '拦截无意义的群聊消息',
+                            hint: '自动过滤普通群成员的纯水群/闲聊提问（跳过主人和群管理员）',
+                            checked: !!muteConfig,
+                            onChange: next => patch({
+                              muteMeaningless: next
+                                ? { mute: false, duration: DEFAULT_MUTE_DURATION, notify: true, prompt: defaultMutePrompt }
+                                : false,
+                            }),
+                          }),
+                          muteConfig && h('div', {
+                            className: 'rounded-lg bg-theme-item',
+                            style: { padding: '12px 14px', display: 'grid', gap: 12 },
+                          },
+                            h(SwitchRow, {
+                              label: '拦截后回复提示此消息无意义',
+                              hint: '关闭则静默跳过，不发送提示',
+                              checked: muteConfig.notify !== false,
+                              onChange: notify => patch({ muteMeaningless: { ...muteConfig, notify } }),
+                            }),
+                            h(SwitchRow, {
+                              label: '同时禁言发言人',
+                              hint: '默认仅跳过不处理；开启后会对违规发言人执行禁言',
+                              checked: !!muteConfig.mute,
+                              onChange: mute => patch({ muteMeaningless: { ...muteConfig, mute } }),
+                            }),
+                            muteConfig.mute && h('div', { style: { display: 'grid', gap: 5 } },
+                              h('span', { className: 'text-xs font-medium text-theme-secondary' }, '禁言时长（1 秒 ~ 30 天）'),
+                              h(DurationInput, {
+                                value: muteConfig.duration ?? DEFAULT_MUTE_DURATION,
+                                onChange: duration => patch({ muteMeaningless: { ...muteConfig, duration } }),
+                              }),
+                            ),
+                            h('div', { style: { display: 'grid', gap: 8 } },
+                              h('div', { style: { ...row, justifyContent: 'space-between' } },
+                                h('button', {
+                                  type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                                  onClick: () => setMutePromptOpen(prev => !prev),
+                                }, mutePromptOpen ? '收起判定规则' : '自定义判定规则提示词'),
+                                defaultMutePrompt && (muteConfig.prompt || '').trim() !== defaultMutePrompt.trim() && h('button', {
+                                  type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                                  onClick: () => patch({ muteMeaningless: { ...muteConfig, prompt: defaultMutePrompt } }),
+                                }, '恢复默认规则'),
+                              ),
+                              mutePromptOpen && h('textarea', {
+                                value: muteConfig.prompt ?? defaultMutePrompt,
+                                rows: 7,
+                                className: 'input-field resize-y text-sm',
+                                style: { minHeight: '150px', lineHeight: 1.55 },
+                                onChange: event => patch({ muteMeaningless: { ...muteConfig, prompt: event.target.value } }),
+                              }),
+                            ),
+                          ),
+                        ),
+                  ),
+                ),
+
+                h(SectionCard, {
+                  title: '生效范围过滤器',
+                  description: `当前生效范围：${scopeLoading ? '加载中…' : scopeError ? '加载失败' : summarizeScope(scopeDraft)}。范围外的消息与事件不会分发给 Harness。`,
+                },
+                  scopeError && h('p', { style: errorStyle }, scopeError),
+                  !scopeLoading && !scopeError && (HostScopeEditor
+                    ? h(Fragment, null,
+                        h(HostScopeEditor, { value: scopeDraft, onChange: setScopeDraft }),
+                        cleanedScopeDraft && h('div', { style: { ...row, justifyContent: 'flex-end' } },
+                          h('button', {
+                            type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                            onClick: () => setScopeDraft(undefined),
+                          }, '重置为全部范围'),
+                        ),
+                      )
+                    : h('p', { className: 'text-theme-muted', style: mutedStyle },
+                        '当前版本未提供内嵌过滤器组件，请前往',
+                        h('a', { href: '#plugins', className: 'text-pink-500 underline underline-offset-2 mx-1' }, '插件页'),
+                        '配置生效范围。')),
+                ),
+              ),
+
+              // Tab 3: Permissions & Tools
+              tab === 'permissions' && h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
+                h(SectionCard, {
+                  title: '访问权限',
+                  description: '控制谁能和 Harness 对话以及非主人的工具访问边界',
+                },
+                  h(SwitchRow, {
+                    label: '仅响应主人消息',
+                    hint: '开启时忽略所有非主人用户的消息',
+                    checked: ownerOnly,
+                    onChange: next => patch({ ownerOnly: next }),
+                    extra: h('span', { className: 'text-theme-muted', style: mutedStyle },
+                      ownersCount === 0 ? '尚未配置，' : ownersCount > 0 ? `已配置 ${ownersCount} 位，` : '',
+                      h('a', { href: '#commands', className: 'text-pink-500 underline underline-offset-2' }, '设置主人'),
+                    ),
+                  }),
+                  !ownerOnly && h('div', {
+                    className: 'border-t border-theme-divider',
+                    style: { paddingTop: 14, display: 'grid', gap: 14 },
+                  },
+                    h(SwitchRow, {
+                      label: '非主人仅允许调用只读工具',
+                      hint: nonOwnerReadonly
+                        ? '已开启：非主人只能查询和回答问题，不能修改文件、执行命令或部署插件'
+                        : '高危：非主人可驱动 AI 执行写文件、命令与插件部署',
+                      checked: nonOwnerReadonly,
+                      onChange: next => {
+                        if (!next && nonOwnerReadonly) setConfirmDanger(true)
+                        else patch({ nonOwnerReadonly: true })
+                      },
+                    }),
+                    nonOwnerReadonly && h('div', { style: { display: 'grid', gap: 8 } },
+                      h('span', { className: 'text-xs font-medium text-theme-secondary' }, '允许非主人额外调用的非只读工具'),
+                      h(ToolListField, {
+                        value: adv.nonOwnerAllowedTools,
+                        onChange: next => patchAdvanced({ nonOwnerAllowedTools: next }),
+                        error: config.errors?.['advanced.nonOwnerAllowedTools'],
+                      }),
+                      hasGroupReadonlyConflict && h('div', {
+                        className: 'rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-300',
+                        style: { padding: '9px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 12 },
+                      },
+                        h('span', null, '当前开启了群聊仅开放只读工具，上方额外开放的非只读工具在群聊内仍会被拦截（仅私聊生效）。'),
+                        h('button', {
+                          type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                          onClick: () => setTab('group'),
+                        }, '前往群聊设置'),
+                      ),
+                    ),
+                  ),
+                ),
+
+                h(SectionCard, {
+                  title: '工具审批策略',
+                  description: '生效顺序：只读限制 > 单个工具覆盖规则 > 全局默认策略',
+                },
+                  h('div', { style: { display: 'grid', gap: 6 } },
+                    h('span', { className: 'text-xs font-medium text-theme-secondary' }, '全部工具的默认策略'),
+                    h(SelectInput, {
+                      value: adv.defaultPolicy || 'default',
+                      options: DEFAULT_POLICY_OPTIONS,
+                      onChange: next => patchAdvanced({ defaultPolicy: next }),
+                    }),
+                  ),
+                  h('div', { style: { display: 'grid', gap: 6 } },
+                    h('span', { className: 'text-xs font-medium text-theme-secondary' }, '单个工具覆盖策略'),
+                    h(PoliciesField, {
+                      value: adv.policies,
+                      onChange: next => patchAdvanced({ policies: next }),
+                      error: config.errors?.['advanced.policies'],
+                    }),
+                  ),
+                ),
+              ),
+
+              // Tab 4: Advanced
+              tab === 'advanced' && h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
+                h(SectionCard, {
+                  title: '会话与交互',
+                  description: '控制排队提示、工具确认等待时长和并发会话数',
+                },
+                  h('div', { style: { display: 'grid', gap: 10 } },
+                    h(SwitchRow, {
+                      label: '任务运行中插话时发送排队提示',
+                      hint: '当前会话仍在执行任务时，回复一条提示告知消息已排队',
+                      checked: queueOn,
+                      onChange: next => patchAdvanced({ queueNotice: next ? { text: queueText || DEFAULT_QUEUE_NOTICE } : false }),
+                    }),
+                    queueOn && h('div', { className: 'rounded-lg bg-theme-item', style: { padding: '10px 12px', display: 'grid', gap: 5 } },
+                      h('span', { className: 'text-xs font-medium text-theme-secondary' }, '提示语内容'),
+                      h('input', {
+                        className: 'input-field text-sm',
+                        value: queueText,
+                        placeholder: DEFAULT_QUEUE_NOTICE,
+                        onChange: event => patchAdvanced({ queueNotice: { text: event.target.value } }),
+                      }),
+                    ),
+                  ),
+                  h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 } },
+                    h('div', { style: { display: 'grid', gap: 5 } },
+                      h('span', { className: 'text-xs font-medium text-theme-secondary' }, '等待主人确认的超时时间'),
+                      h(DurationInput, {
+                        value: adv.approvalTimeout ?? 600_000,
+                        onChange: approvalTimeout => patchAdvanced({ approvalTimeout }),
+                      }),
+                    ),
+                    h(NumberField, {
+                      label: '同时运行的会话数上限（1 ~ 50）',
+                      value: adv.maxConcurrentSessions ?? 6,
+                      min: 1, max: 50,
+                      onChange: maxConcurrentSessions => patchAdvanced({ maxConcurrentSessions }),
+                    }),
+                  ),
+                ),
+
+                h(SectionCard, {
+                  title: '额外只读目录',
+                  description: '允许 AI 只读访问的额外本地路径',
+                },
+                  h(ReadonlyDirsField, {
+                    value: adv.readonlyDirs,
+                    onChange: readonlyDirs => patchAdvanced({ readonlyDirs }),
+                    error: config.errors?.['advanced.readonlyDirs'],
+                  }),
+                ),
+
+                h(SectionCard, {
+                  title: '步数、Token 与压缩限制',
+                  description: `每轮最多 ${limits.maxSteps ?? 30} 步 · 上下文窗口 ${limits.contextWindow ?? 128000} · 保留近期会话 ${limits.maxStoredSessions ?? 10} 个`,
+                },
+                  h('div', { style: row },
+                    h('button', {
+                      type: 'button', className: 'btn-glass text-xs', style: nowrapBtn,
+                      onClick: () => setLimitsOpen(prev => !prev),
+                    }, limitsOpen ? '收起参数' : '展开调整参数'),
+                  ),
+                  limitsOpen && h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 } },
+                    h(NumberField, { label: '每轮最多执行步数（1 ~ 200）', value: limits.maxSteps ?? 30, min: 1, max: 200, onChange: maxSteps => patchLimits({ maxSteps }) }),
+                    h(NumberField, { label: '每轮 Token 上限（0 表示不限）', value: limits.turnTokenBudget ?? 2_000_000, min: 0, onChange: turnTokenBudget => patchLimits({ turnTokenBudget }) }),
+                    h(NumberField, { label: '每天 Token 上限（0 表示不限）', value: limits.dailyTokenBudget ?? 10_000_000, min: 0, onChange: dailyTokenBudget => patchLimits({ dailyTokenBudget }) }),
+                    h(NumberField, { label: '单次工具输出最大字符数', value: limits.toolOutputLimit ?? 30_000, min: 1000, onChange: toolOutputLimit => patchLimits({ toolOutputLimit }) }),
+                    h(NumberField, { label: '模型上下文窗口大小（token）', value: limits.contextWindow ?? 128_000, min: 4000, onChange: contextWindow => patchLimits({ contextWindow }) }),
+                    h(NumberField, { label: '磁盘保留近期会话数（0 表示纯内存）', value: limits.maxStoredSessions ?? 10, min: 0, max: 100, onChange: maxStoredSessions => patchLimits({ maxStoredSessions }) }),
+                    h('label', { style: { display: 'grid', gap: 5, gridColumn: '1 / -1' } },
+                      h('span', { className: 'text-xs font-medium text-theme-secondary' },
+                        `自动压缩触发比例：${Math.round((limits.compactAt ?? 0.75) * 100)}%（0% 表示关闭）`),
+                      h('input', {
+                        type: 'range', min: 0, max: 1, step: 0.05,
+                        value: limits.compactAt ?? 0.75,
+                        className: 'accent-pink-500',
+                        onChange: event => patchLimits({ compactAt: Number(event.target.value) }),
+                      }),
+                    ),
+                  ),
+                ),
+              ),
+
+              // Unified footer save bar
+              h('div', {
+                className: 'border-t border-theme-divider',
+                style: { paddingTop: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' },
+              },
+                h('span', { className: 'text-xs text-theme-muted' },
+                  anyDirty
+                    ? (scopeDirty && configDirty ? '有未保存的配置和生效范围修改' : scopeDirty ? '有未保存的生效范围修改' : '有未保存的配置修改')
+                    : '所有设置均已保存'),
+                h('button', {
+                  type: 'button',
+                  className: anyDirty ? 'btn-primary text-sm' : 'btn-glass text-sm',
+                  style: nowrapBtn,
+                  disabled: savingAll || config.saving,
+                  onClick: saveAll,
+                }, savingAll || config.saving ? '保存中…' : '保存设置'),
+              ),
+            ),
+    ),
+
+    confirmDanger && h(DangerConfirmDialog, {
+      onCancel: () => setConfirmDanger(false),
+      onConfirm: () => {
+        setConfirmDanger(false)
+        patch({ nonOwnerReadonly: false })
+      },
+    }),
   )
 }
 
 export default function apply(ctx) {
-  ctx.field('harness-system-prompt', SystemPromptField)
-  ctx.field('harness-owner-only', OwnerOnlyField)
-  ctx.field('harness-non-owner-readonly', NonOwnerReadonlyField)
-  ctx.field('harness-mute-prompt', MutePromptField)
-  ctx.field('harness-policies', PoliciesField)
-  ctx.field('harness-tool-list', ToolListField)
-  ctx.field('harness-dirs', ReadonlyDirsField)
   ctx.page({ id: 'settings', title: 'Harness', icon: 'bot', component: HarnessPage, settings: true })
 }

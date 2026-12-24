@@ -588,7 +588,14 @@ describe('ApprovalGate', () => {
 describe('chat/index (registerChat)', () => {
   async function setupChatEnv(
     script: ScriptStep[] = [],
-    options: { ownerOnly?: boolean; allowGroups?: boolean; queueNotice?: () => string } = {},
+    options: {
+      ownerOnly?: boolean
+      allowGroups?: boolean
+      queueNotice?: () => string
+      proactiveReply?: () => false | { probability: number; cooldown: number }
+      muteMeaningless?: () => false | { mute: boolean; duration: number; notify?: boolean; prompt?: string }
+      random?: () => number
+    } = {},
   ) {
     const app: TestApp = await createTestApp()
     app.commands.owners = ['owner1']
@@ -679,6 +686,9 @@ describe('chat/index (registerChat)', () => {
       model: () => 'fake/fake-model',
       ownerOnly: () => options.ownerOnly ?? true,
       allowGroups: () => options.allowGroups ?? false,
+      proactiveReply: options.proactiveReply,
+      muteMeaningless: options.muteMeaningless,
+      random: options.random,
       queueNotice: options.queueNotice,
       outboxInterval: 0,
     })
@@ -1290,6 +1300,42 @@ describe('chat/index (registerChat)', () => {
     await env.manager.idle()
     expect(env.scripted.received[2].messages.find(m => m.role === 'user')!.content)
       .toBe('[普通群友(u-mem) · 群成员] 禁言别人')
+  })
+
+  it('proactively replies in groups without @ according to probability, cooldown, and never triggers meaningless mute', async () => {
+    const rolls = [0.9, 0.05, 0.01]
+    let idx = 0
+    const env = await setupChatEnv([
+      { text: '哈哈我也觉得' },
+    ], {
+      allowGroups: true,
+      ownerOnly: false,
+      proactiveReply: () => ({ probability: 0.2, cooldown: 60_000 }),
+      muteMeaningless: () => ({ mute: true, duration: 60_000, notify: true }),
+      random: () => rolls[idx++] ?? 0.99,
+    })
+
+    // 1. Slash command never triggers proactive reply
+    await env.bot.receive('/help', { userId: 'u1', guildId: 'g-pro' })
+    expect(env.scripted.received).toHaveLength(0)
+
+    // 2. Roll 0.9 >= 0.2 -> skipped
+    await env.bot.receive('今天天气真不错', { userId: 'u1', guildId: 'g-pro' })
+    expect(env.scripted.received).toHaveLength(0)
+
+    // 3. Roll 0.05 < 0.2 -> triggers proactive reply even on casual chat, without meaningless mute
+    await env.bot.receive('你好', { userId: 'u1', name: '群友1', guildId: 'g-pro' })
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('哈哈我也觉得')))
+    expect(env.bot.sent.some(m => m.content.includes('无意义'))).toBe(false)
+    const promptMsg = env.scripted.received[0].messages.find(m => m.role === 'user')!.content as string
+    expect(promptMsg).toContain('[群聊主动发言')
+    expect(promptMsg).toContain('你好')
+
+    // 4. Immediately sending another message in the same group is blocked by 60s cooldown
+    await env.bot.receive('再说一句', { userId: 'u2', guildId: 'g-pro' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(1)
   })
 })
 

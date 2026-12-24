@@ -9,7 +9,7 @@ import { OwnerNotesStore } from './agent/owner-notes.js'
 import { DEFAULT_SYSTEM_PROMPT, mergeLegacyPersona, systemPrompt } from './agent/prompt.js'
 import { BackgroundTaskManager } from './agent/tasks.js'
 import { ApprovalGate } from './chat/approval.js'
-import { registerChat, type GroupContextConfig } from './chat/index.js'
+import { registerChat, type GroupContextConfig, type ProactiveReplyConfig } from './chat/index.js'
 import { classifyMeaninglessMessage } from './chat/meaningless.js'
 import { Owners } from './chat/owners.js'
 import { setupTools, type DefaultToolPolicy, type ToolSettings } from './tools-service/index.js'
@@ -45,7 +45,7 @@ export interface LimitsConfig {
 
 export type QueueNoticeConfig = false | { text: string }
 export type MuteMeaninglessConfig = AutoMuteSetting
-export type { GroupContextConfig }
+export type { GroupContextConfig, ProactiveReplyConfig }
 
 export interface AdvancedConfig {
   limits: LimitsConfig
@@ -68,6 +68,7 @@ export interface Config {
   ownerOnly: boolean
   nonOwnerReadonly: boolean
   allowGroups: boolean
+  proactiveReply: ProactiveReplyConfig
   groupContext: GroupContextConfig
   muteMeaningless: MuteMeaninglessConfig
   advanced: AdvancedConfig
@@ -100,6 +101,8 @@ const DefaultPolicySchema: Schema<DefaultToolPolicy> = Schema.union([
 
 const DEFAULT_QUEUE_NOTICE = '已收到，会在下一步一并处理'
 const DEFAULT_GROUP_CONTEXT_MAX = 30
+const DEFAULT_PROACTIVE_PROBABILITY = 0.1
+const DEFAULT_PROACTIVE_COOLDOWN = 60_000
 const DEFAULT_MUTE_MEANINGLESS_DURATION = 600_000
 export const DEFAULT_MUTE_MEANINGLESS_PROMPT = [
   '严格模式：仅放行「技术性问题」或「有明确诉求、能切实帮助解决实际问题」的提问（例如编程开发、报错排查、运维配置、软件与框架使用、学习/工作疑难、看图或引用上下文解决具体问题等）。',
@@ -124,6 +127,14 @@ const GroupContextSchema: Schema<GroupContextConfig> = Schema.union([
     maxMessages: Schema.natural().default(DEFAULT_GROUP_CONTEXT_MAX).description('每个群最多保留多少条近期非 @ 消息（0 表示不限制，默认 30 条）'),
   }),
 ]).default(false).description('群聊中非 @ 机器人的消息也进入上下文（供被 @ 提问时参考）')
+
+const ProactiveReplySchema: Schema<ProactiveReplyConfig> = Schema.union([
+  Schema.const(false).description('关闭'),
+  Schema.object({
+    probability: Schema.number().min(0.01).max(1).step(0.01).role('slider').default(DEFAULT_PROACTIVE_PROBABILITY).description('收到非 @ 群消息时的主动发言概率'),
+    cooldown: Schema.natural().role('ms').default(DEFAULT_PROACTIVE_COOLDOWN).description('同一群聊两次主动发言的最小冷却间隔（0 表示不限）'),
+  }),
+]).default(false).description('群聊中无需 @ 机器人按概率主动发言')
 
 const MuteMeaninglessSchema: Schema<MuteMeaninglessConfig> = Schema.union([
   Schema.const(false).description('关闭'),
@@ -166,6 +177,7 @@ export const Config: Schema<Config> = Schema.object({
   ownerOnly: Schema.boolean().role('harness-owner-only').default(true).description('仅响应主人消息'),
   nonOwnerReadonly: Schema.boolean().role('harness-non-owner-readonly').default(true).description('非主人仅允许调用只读工具'),
   allowGroups: Schema.boolean().default(false).description('允许群聊触发（@机器人）'),
+  proactiveReply: ProactiveReplySchema,
   groupContext: GroupContextSchema,
   muteMeaningless: MuteMeaninglessSchema,
   advanced: AdvancedSchema,
@@ -196,6 +208,24 @@ function normalizeConfig(raw?: RawConfig): Config {
     : rawQueue && typeof rawQueue === 'object'
       ? { text: typeof rawQueue.text === 'string' ? rawQueue.text : DEFAULT_QUEUE_NOTICE }
       : defaults.advanced.queueNotice
+  const rawProactive = raw?.proactiveReply as unknown
+  const proactiveReply: ProactiveReplyConfig = rawProactive === false
+    ? false
+    : rawProactive === true
+      ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
+      : rawProactive && typeof rawProactive === 'object'
+        ? {
+            probability: typeof (rawProactive as { probability?: unknown }).probability === 'number'
+              && Number.isFinite((rawProactive as { probability: number }).probability)
+              ? Math.min(1, Math.max(0.01, (rawProactive as { probability: number }).probability))
+              : DEFAULT_PROACTIVE_PROBABILITY,
+            cooldown: typeof (rawProactive as { cooldown?: unknown }).cooldown === 'number'
+              && Number.isFinite((rawProactive as { cooldown: number }).cooldown)
+              && (rawProactive as { cooldown: number }).cooldown >= 0
+              ? Math.floor((rawProactive as { cooldown: number }).cooldown)
+              : DEFAULT_PROACTIVE_COOLDOWN,
+          }
+        : defaults.proactiveReply
   const rawGroupCtx = raw?.groupContext as unknown
   const groupContext: GroupContextConfig = rawGroupCtx === false
     ? false
@@ -241,6 +271,7 @@ function normalizeConfig(raw?: RawConfig): Config {
     ownerOnly: raw?.ownerOnly ?? defaults.ownerOnly,
     nonOwnerReadonly: raw?.nonOwnerReadonly ?? defaults.nonOwnerReadonly,
     allowGroups: raw?.allowGroups ?? defaults.allowGroups,
+    proactiveReply,
     groupContext,
     muteMeaningless,
     advanced: {
@@ -502,6 +533,7 @@ export async function apply(ctx: Context, raw?: RawConfig) {
     model: modelLabel,
     ownerOnly: () => state.current.ownerOnly,
     allowGroups: () => state.current.allowGroups,
+    proactiveReply: () => state.current.proactiveReply,
     groupContext: () => state.current.groupContext,
     muteMeaningless: () => state.current.muteMeaningless,
     classifyMeaningless: (content, rulePrompt, context) => classifyMeaninglessMessage(

@@ -17,6 +17,7 @@ import { formatDuration, type AutoMuteSetting } from '../tools/bots/index.js'
 import { errorText } from '../tools-service/index.js'
 
 export type GroupContextConfig = false | { maxMessages: number }
+export type ProactiveReplyConfig = false | { probability: number; cooldown: number }
 
 export interface ChatDeps {
   manager: SessionManager
@@ -30,6 +31,10 @@ export interface ChatDeps {
   allowGroups?: () => boolean
   /** Whether non-@ group messages are buffered and injected into context on @bot turns */
   groupContext?: () => GroupContextConfig
+  /** Randomly reply to non-@ group messages without being mentioned */
+  proactiveReply?: () => ProactiveReplyConfig
+  /** Injectable PRNG for deterministic proactive-reply testing */
+  random?: () => number
   /** Auto-mute setting for meaningless group messages from non-owners */
   muteMeaningless?: () => AutoMuteSetting
   /** Dedicated Stage-2 AI classifier for semantic meaningless-message detection */
@@ -846,6 +851,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
   const outboxes = new Map<string, Outbox>()
   const ambient = new GroupAmbientStore()
   const sentMemory = new BotSentMemory()
+  const lastProactiveAt = new Map<string, number>()
 
   ctx.on('bot/before-send', (bot, channelId, content, next) => {
     try {
@@ -925,24 +931,56 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
       }
     }
 
+    const ownerOnly = deps.ownerOnly?.() ?? true
+    let isOwner: boolean | undefined
+    const checkOwner = async () => (isOwner ??= await owners.is(session))
+
+    let proactiveTurn = false
     if (isGroup) {
       if (!(deps.allowGroups?.() ?? false)) return next()
-      if (!session.stripped.atSelf && !hasAtSelf(session.elements ?? [], session.selfId)) {
-        const groupCtx = deps.groupContext?.()
-        if (groupCtx) {
-          ambient.record(channel, session, groupCtx.maxMessages)
+      const atSelf = Boolean(session.stripped.atSelf || hasAtSelf(session.elements ?? [], session.selfId))
+      if (!atSelf) {
+        const recordAmbient = () => {
+          const groupCtx = deps.groupContext?.()
+          if (groupCtx) ambient.record(channel, session, groupCtx.maxMessages)
         }
-        return next()
+        const proactive = deps.proactiveReply?.()
+        if (!proactive || proactive.probability <= 0 || (session.userId && session.userId === session.selfId)) {
+          recordAmbient()
+          return next()
+        }
+        // Skip slash commands or busy channels so proactive replies never collide with active tasks or other plugins.
+        if ((controlText && controlText.startsWith('/')) || channelSessionsOf(channel).some(item => !!item.turn)) {
+          recordAmbient()
+          return next()
+        }
+        if (ownerOnly && !(await checkOwner())) {
+          recordAmbient()
+          return next()
+        }
+        const now = Date.now()
+        const lastAt = lastProactiveAt.get(channel) ?? 0
+        if (proactive.cooldown > 0 && now - lastAt < proactive.cooldown) {
+          recordAmbient()
+          return next()
+        }
+        const roll = (deps.random ?? Math.random)()
+        if (roll >= proactive.probability) {
+          recordAmbient()
+          return next()
+        }
+        proactiveTurn = true
+        lastProactiveAt.set(channel, now)
       }
     }
-    const ownerOnly = deps.ownerOnly?.() ?? true
-    const isOwner = await owners.is(session)
-    if (ownerOnly && !isOwner) return next()
+
+    const ownerFlag = await checkOwner()
+    if (ownerOnly && !ownerFlag) return next()
 
     const outbox = outboxOf(channel, session)
 
-    // 2. Out-of-band owner controls (never go through the AI model so they still work if a turn is stuck or the API is down)
-    if (isOwner && controlText) {
+    // 2. Out-of-band owner controls (only for direct messages or explicit @bot mentions in groups)
+    if (ownerFlag && controlText && !proactiveTurn) {
       const stopReq = parseStopReply(controlText)
       if (stopReq) {
         if (stopReq.id && deps.tasks) {
@@ -1000,7 +1038,10 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     if (!rawContent) return next()
 
     const dispatchToAgent = () => {
-      let content = isGroup && !ownerOnly ? prefixSender(rawContent, session, isOwner) : rawContent
+      let content = isGroup && !ownerOnly ? prefixSender(rawContent, session, ownerFlag) : rawContent
+      if (proactiveTurn) {
+        content = prependTextBlock(content, '[群聊主动发言：对方并未 @ 你，请结合群聊上下文简短自然地接话回应]')
+      }
       const key = sessionKey(session)
       const userName = session.event?.member?.nick || session.event?.user?.nick || session.event?.user?.name || session.userId
       const agentSession = deps.manager.open(key, bindingOf(channel, outbox), false, { isGroup })
@@ -1023,7 +1064,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
       }
       const submitted = deps.manager.submit(agentSession, content, () => {
         void outbox.send('正在等其他会话完成…', reply)
-      }, { byOwner: isOwner, reply, userId: session.userId, userName })
+      }, { byOwner: ownerFlag, reply, userId: session.userId, userName })
       if (submitted === 'queued') {
         const notice = (deps.queueNotice ? deps.queueNotice() : '已收到，会在下一步一并处理').trim()
         if (notice) void outbox.send(notice, reply)
@@ -1033,8 +1074,8 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
       void submitted.then(outcome => outbox.send(outcome.text, outcome.reply ?? reply)).catch(() => {})
     }
 
-    // Two-stage meaningless-message gate for non-owner, non-admin group members (never blocks middleware or other users)
-    if (isGroup && !isOwner && session.userId && session.userId !== session.selfId) {
+    // Two-stage meaningless-message gate for non-owner, non-admin group members (only on explicit @bot mentions)
+    if (isGroup && !proactiveTurn && !ownerFlag && session.userId && session.userId !== session.selfId) {
       const muteCfg = deps.muteMeaningless?.()
       if (muteCfg) {
         const guildId = session.guildId || session.channelId
