@@ -3,7 +3,7 @@ import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useSta
 import { createPortal } from 'react-dom'
 import * as webuiSdk from '@luckylillia-dev/plugin-sdk/webui'
 import {
-  DurationInput, Icon, PathInput, PluginIcon, SchemaForm, SelectInput, StatusNotice,
+  Icon, PathInput, PluginIcon, SchemaForm, SelectInput, StatusNotice,
   usePluginConfig, usePluginContext, usePluginStatus,
 } from '@luckylillia-dev/plugin-sdk/webui'
 
@@ -66,6 +66,9 @@ const DEFAULT_QUEUE_NOTICE = '已收到，会在下一步一并处理'
 const DEFAULT_GROUP_CONTEXT_MAX = 30
 const DEFAULT_PROACTIVE_PROBABILITY = 0.1
 const DEFAULT_PROACTIVE_COOLDOWN = 60_000
+const DEFAULT_RATE_LIMIT_COOLDOWN = 0
+const DEFAULT_RATE_LIMIT_MAX_REPLIES = 5
+const DEFAULT_RATE_LIMIT_WINDOW = 600_000
 const DEFAULT_MUTE_DURATION = 600_000
 
 const POLICY_LABELS = {
@@ -271,6 +274,38 @@ function NumberField({ label, hint, value, onChange, min = 0, max, step = 1, err
         if (Number.isFinite(num)) onChange(num)
       },
     }),
+    hint && h('span', { className: 'text-theme-muted', style: mutedStyle }, hint),
+    error && h('span', { style: errorStyle }, error),
+  )
+}
+
+function SecondsField({ label, hint, valueMs, onChangeMs, minSec = 0, maxSec, error }) {
+  const seconds = Number.isFinite(valueMs) ? Math.max(minSec, Math.round(valueMs / 1000)) : minSec
+  return h('label', { style: { display: 'grid', gap: 5, minWidth: 0 } },
+    h('span', { className: 'text-xs font-medium text-theme-secondary' }, label),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+      h('input', {
+        type: 'number',
+        className: `input-field text-sm${error ? ' border-red-400' : ''}`,
+        style: { flex: 1, minWidth: 0 },
+        value: seconds,
+        min: minSec,
+        ...(maxSec !== undefined ? { max: maxSec } : {}),
+        step: 1,
+        onChange: event => {
+          const raw = event.target.value
+          if (raw === '') {
+            onChangeMs(minSec * 1000)
+            return
+          }
+          const num = Number(raw)
+          if (!Number.isFinite(num)) return
+          const clamped = Math.max(minSec, maxSec !== undefined ? Math.min(maxSec, Math.floor(num)) : Math.floor(num))
+          onChangeMs(clamped * 1000)
+        },
+      }),
+      h('span', { className: 'text-xs text-theme-muted', style: { flexShrink: 0 } }, '秒'),
+    ),
     hint && h('span', { className: 'text-theme-muted', style: mutedStyle }, hint),
     error && h('span', { style: errorStyle }, error),
   )
@@ -649,10 +684,14 @@ function HarnessPage() {
   const ownerOnly = value ? value.ownerOnly !== false : true
   const nonOwnerReadonly = value ? value.nonOwnerReadonly !== false : true
   const allowGroups = value ? Boolean(value.allowGroups) : false
+  const atReplyProbability = typeof value?.atReplyProbability === 'number' && Number.isFinite(value.atReplyProbability)
+    ? Math.min(1, Math.max(0, value.atReplyProbability))
+    : 1
   const adv = value?.advanced || {}
   const limits = adv.limits || {}
   const groupReadonly = adv.groupReadonly !== false
   const proactiveConfig = value?.proactiveReply && typeof value.proactiveReply === 'object' ? value.proactiveReply : null
+  const rateLimitConfig = value?.groupRateLimit && typeof value.groupRateLimit === 'object' ? value.groupRateLimit : null
   const groupContextOn = Boolean(value?.groupContext && typeof value.groupContext === 'object')
   const muteConfig = value?.muteMeaningless && typeof value.muteMeaningless === 'object' ? value.muteMeaningless : null
   const queueOn = adv.queueNotice !== false
@@ -735,11 +774,11 @@ function HarnessPage() {
               tab === 'group' && h('div', { style: { display: 'grid', gap: 16, minWidth: 0 } },
                 h(SectionCard, {
                   title: '群聊触发与行为',
-                  description: '控制 Harness 是否响应群内 @ 消息，以及群聊下的安全与上下文策略',
+                  description: '控制 Harness 在群聊中的响应方式、频次限制与上下文策略',
                 },
                   h(SwitchRow, {
-                    label: '允许群聊触发（@ 机器人）',
-                    hint: '关闭时仅响应私聊消息',
+                    label: '允许群聊触发',
+                    hint: '开启后允许在群聊中响应消息，默认需 @ 机器人触发；关闭时仅响应私聊',
                     checked: allowGroups,
                     onChange: next => patch({ allowGroups: next }),
                   }),
@@ -757,22 +796,39 @@ function HarnessPage() {
                     className: 'border-t border-theme-divider',
                     style: { paddingTop: 14, display: 'grid', gap: 14 },
                   },
-                    h(SwitchRow, {
-                      label: '群聊仅开放只读工具',
-                      hint: '防范群消息提示注入，开启后群内只能查询和回答问题，修改或部署请私聊执行',
-                      checked: groupReadonly,
-                      onChange: next => patchAdvanced({ groupReadonly: next }),
-                    }),
+                    // Independent @bot reply probability (works whether proactive reply is on or off)
+                    h('label', { style: { display: 'grid', gap: 6 } },
+                      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+                        h('span', { className: 'text-sm font-medium text-theme' }, '被 @ 时回复概率'),
+                        h('span', { className: 'text-xs font-semibold text-pink-500 font-mono' },
+                          atReplyProbability >= 1
+                            ? '100%（必回）'
+                            : atReplyProbability <= 0
+                              ? '0%（不响应）'
+                              : `${Math.round(atReplyProbability * 100)}%`),
+                      ),
+                      h('input', {
+                        type: 'range',
+                        min: 0,
+                        max: 1,
+                        step: 0.01,
+                        value: atReplyProbability,
+                        className: 'accent-pink-500',
+                        onChange: event => patch({ atReplyProbability: Number(event.target.value) }),
+                      }),
+                      h('span', { className: 'text-theme-muted', style: mutedStyle },
+                        '群内被 @ 时的回复概率，100% 为必回，0% 为忽略普通 @ 消息（主人的停止、新会话和审批命令始终生效）'),
+                    ),
 
                     // Proactive reply without @bot
                     h('div', { style: { display: 'grid', gap: 10 } },
                       h(SwitchRow, {
                         label: '无需 @ 主动发言',
-                        hint: '群聊中即使没有 @ 机器人，也按设定概率随机参与对话（跳过命令和正在执行任务的群）',
+                        hint: '不 @ 机器人时也按设定概率随机参与群聊（跳过命令和正在执行任务的群）',
                         checked: !!proactiveConfig,
                         onChange: next => patch({
                           proactiveReply: next
-                            ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN, includeAt: false }
+                            ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
                             : false,
                         }),
                       }),
@@ -798,21 +854,68 @@ function HarnessPage() {
                             }),
                           }),
                         ),
-                        h('div', { style: { display: 'grid', gap: 5 } },
-                          h('span', { className: 'text-xs font-medium text-theme-secondary' }, '同群最小发言间隔（0 表示不限冷却）'),
-                          h(DurationInput, {
-                            value: proactiveConfig.cooldown ?? DEFAULT_PROACTIVE_COOLDOWN,
-                            onChange: cooldown => patch({
-                              proactiveReply: { ...proactiveConfig, cooldown },
-                            }),
+                        h(SecondsField, {
+                          label: '主动发言最小间隔（0 表示不限）',
+                          valueMs: proactiveConfig.cooldown ?? DEFAULT_PROACTIVE_COOLDOWN,
+                          minSec: 0,
+                          onChangeMs: cooldown => patch({
+                            proactiveReply: { ...proactiveConfig, cooldown },
                           }),
-                        ),
+                        }),
+                      ),
+                    ),
+
+                    // Global group reply rate limit (covers both passive @bot and proactive replies)
+                    h('div', { style: { display: 'grid', gap: 10 } },
+                      h(SwitchRow, {
+                        label: '群聊发言频次限制',
+                        hint: '同时限制主动发言和被动 @ 回复的频率，防止群内刷屏或消耗过多额度',
+                        checked: !!rateLimitConfig,
+                        onChange: next => patch({
+                          groupRateLimit: next
+                            ? {
+                                cooldown: DEFAULT_RATE_LIMIT_COOLDOWN,
+                                maxReplies: DEFAULT_RATE_LIMIT_MAX_REPLIES,
+                                window: DEFAULT_RATE_LIMIT_WINDOW,
+                                exemptOwner: true,
+                              }
+                            : false,
+                        }),
+                      }),
+                      rateLimitConfig && h('div', {
+                        className: 'rounded-lg bg-theme-item',
+                        style: { padding: '12px 14px', display: 'grid', gap: 12 },
+                      },
+                        h(SecondsField, {
+                          label: '同群最小发言间隔（0 表示不限）',
+                          valueMs: rateLimitConfig.cooldown ?? DEFAULT_RATE_LIMIT_COOLDOWN,
+                          minSec: 0,
+                          onChangeMs: cooldown => patch({
+                            groupRateLimit: { ...rateLimitConfig, cooldown },
+                          }),
+                        }),
+                        h(NumberField, {
+                          label: '时间窗口内最多发言次数（0 表示不限）',
+                          value: rateLimitConfig.maxReplies ?? DEFAULT_RATE_LIMIT_MAX_REPLIES,
+                          min: 0,
+                          onChange: maxReplies => patch({
+                            groupRateLimit: { ...rateLimitConfig, maxReplies },
+                          }),
+                        }),
+                        (rateLimitConfig.maxReplies ?? DEFAULT_RATE_LIMIT_MAX_REPLIES) > 0 && h(SecondsField, {
+                          label: '统计时间窗口',
+                          valueMs: rateLimitConfig.window ?? DEFAULT_RATE_LIMIT_WINDOW,
+                          minSec: 1,
+                          onChangeMs: window => patch({
+                            groupRateLimit: { ...rateLimitConfig, window: Math.max(1000, window) },
+                          }),
+                        }),
                         h(SwitchRow, {
-                          label: '@ 机器人也按概率随机回复',
-                          hint: '开启后群内 @ 机器人不再必回，与普通群消息共用上述概率和冷却（主人的停止/新会话/审批命令不受影响）',
-                          checked: Boolean(proactiveConfig.includeAt),
-                          onChange: includeAt => patch({
-                            proactiveReply: { ...proactiveConfig, includeAt },
+                          label: '主人不受频次限制',
+                          hint: '开启时主人随时可正常触发；关闭后主人的普通群消息也会一起受限（停止/新会话/审批命令始终不受影响）',
+                          checked: rateLimitConfig.exemptOwner !== false,
+                          onChange: exemptOwner => patch({
+                            groupRateLimit: { ...rateLimitConfig, exemptOwner },
                           }),
                         }),
                       ),
@@ -867,13 +970,13 @@ function HarnessPage() {
                               checked: !!muteConfig.mute,
                               onChange: mute => patch({ muteMeaningless: { ...muteConfig, mute } }),
                             }),
-                            muteConfig.mute && h('div', { style: { display: 'grid', gap: 5 } },
-                              h('span', { className: 'text-xs font-medium text-theme-secondary' }, '禁言时长（1 秒 ~ 30 天）'),
-                              h(DurationInput, {
-                                value: muteConfig.duration ?? DEFAULT_MUTE_DURATION,
-                                onChange: duration => patch({ muteMeaningless: { ...muteConfig, duration } }),
-                              }),
-                            ),
+                            muteConfig.mute && h(SecondsField, {
+                              label: '禁言时长（1 ~ 2592000 秒）',
+                              valueMs: muteConfig.duration ?? DEFAULT_MUTE_DURATION,
+                              minSec: 1,
+                              maxSec: 2_592_000,
+                              onChangeMs: duration => patch({ muteMeaningless: { ...muteConfig, duration } }),
+                            }),
                             h('div', { style: { display: 'grid', gap: 8 } },
                               h('div', { style: { ...row, justifyContent: 'space-between' } },
                                 h('button', {
@@ -895,6 +998,13 @@ function HarnessPage() {
                             ),
                           ),
                         ),
+
+                    h(SwitchRow, {
+                      label: '群聊仅开放只读工具',
+                      hint: '防范群消息提示注入，开启后群内只能查询和回答问题，修改或部署请私聊执行',
+                      checked: groupReadonly,
+                      onChange: next => patchAdvanced({ groupReadonly: next }),
+                    }),
                   ),
                 ),
 
@@ -1019,13 +1129,12 @@ function HarnessPage() {
                     ),
                   ),
                   h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14 } },
-                    h('div', { style: { display: 'grid', gap: 5 } },
-                      h('span', { className: 'text-xs font-medium text-theme-secondary' }, '等待主人确认的超时时间'),
-                      h(DurationInput, {
-                        value: adv.approvalTimeout ?? 600_000,
-                        onChange: approvalTimeout => patchAdvanced({ approvalTimeout }),
-                      }),
-                    ),
+                    h(SecondsField, {
+                      label: '等待主人确认的超时时间（最少 10 秒）',
+                      valueMs: adv.approvalTimeout ?? 600_000,
+                      minSec: 10,
+                      onChangeMs: approvalTimeout => patchAdvanced({ approvalTimeout }),
+                    }),
                     h(NumberField, {
                       label: '同时运行的会话数上限（1 ~ 50）',
                       value: adv.maxConcurrentSessions ?? 6,

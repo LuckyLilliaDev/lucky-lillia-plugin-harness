@@ -18,6 +18,14 @@ import { errorText } from '../tools-service/index.js'
 
 export type GroupContextConfig = false | { maxMessages: number }
 export type ProactiveReplyConfig = false | { probability: number; cooldown: number; includeAt?: boolean }
+export type GroupRateLimitConfig =
+  | false
+  | {
+      cooldown: number
+      maxReplies: number
+      window: number
+      exemptOwner: boolean
+    }
 
 export interface ChatDeps {
   manager: SessionManager
@@ -29,10 +37,16 @@ export interface ChatDeps {
   model: () => string
   ownerOnly?: () => boolean
   allowGroups?: () => boolean
+  /** Reply probability (0..1) when @-mentioned in a group; 1 = always reply, 0 = ignore non-control @ mentions */
+  atReplyProbability?: () => number
   /** Whether non-@ group messages are buffered and injected into context on @bot turns */
   groupContext?: () => GroupContextConfig
   /** Randomly reply to non-@ group messages without being mentioned */
   proactiveReply?: () => ProactiveReplyConfig
+  /** Global group reply rate limit covering both passive @bot and proactive replies */
+  groupRateLimit?: () => GroupRateLimitConfig
+  /** Injectable clock for deterministic rate-limit testing */
+  now?: () => number
   /** Injectable PRNG for deterministic proactive-reply testing */
   random?: () => number
   /** Auto-mute setting for meaningless group messages from non-owners */
@@ -852,6 +866,45 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
   const ambient = new GroupAmbientStore()
   const sentMemory = new BotSentMemory()
   const lastProactiveAt = new Map<string, number>()
+  const groupReplyLog = new Map<string, number[]>()
+  const getNow = () => (deps.now ?? Date.now)()
+
+  const isGroupRateLimited = (
+    channel: string,
+    limit: Exclude<GroupRateLimitConfig, false>,
+    now: number,
+  ): boolean => {
+    const timestamps = groupReplyLog.get(channel)
+    if (!timestamps || !timestamps.length) return false
+    const last = timestamps[timestamps.length - 1]
+    if (limit.cooldown > 0 && now - last < limit.cooldown) return true
+    if (limit.maxReplies > 0) {
+      const windowMs = Math.max(1000, limit.window)
+      const cutoff = now - windowMs
+      let count = 0
+      for (let i = timestamps.length - 1; i >= 0; i--) {
+        if (timestamps[i] > cutoff) count++
+        else break
+      }
+      if (count >= limit.maxReplies) return true
+    }
+    return false
+  }
+
+  const recordGroupReply = (channel: string, now: number): void => {
+    const limit = deps.groupRateLimit?.()
+    const retainMs = Math.max(
+      limit ? limit.window : 0,
+      limit ? limit.cooldown : 0,
+      3_600_000,
+    )
+    const cutoff = now - retainMs
+    const prev = groupReplyLog.get(channel) ?? []
+    const next = prev.filter(ts => ts > cutoff)
+    next.push(now)
+    if (next.length > 1000) next.splice(0, next.length - 1000)
+    groupReplyLog.set(channel, next)
+  }
 
   ctx.on('bot/before-send', (bot, channelId, content, next) => {
     try {
@@ -935,23 +988,59 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     let isOwner: boolean | undefined
     const checkOwner = async () => (isOwner ??= await owners.is(session))
 
+    const recordAmbient = () => {
+      if (!isGroup) return
+      const groupCtx = deps.groupContext?.()
+      if (groupCtx) ambient.record(channel, session, groupCtx.maxMessages)
+    }
+
     let proactiveTurn = false
+    let isOwnerControl = false
     if (isGroup) {
       if (!(deps.allowGroups?.() ?? false)) return next()
       const atSelf = Boolean(session.stripped.atSelf || hasAtSelf(session.elements ?? [], session.selfId))
       const proactive = deps.proactiveReply?.()
-      const isOwnerControl = Boolean(
+      const rateLimit = deps.groupRateLimit?.()
+      isOwnerControl = Boolean(
         atSelf
         && controlText
         && (parseStopReply(controlText) || parseNewSessionReply(controlText))
         && await checkOwner(),
       )
-      const useProactiveGate = !atSelf || (Boolean(proactive && proactive.includeAt) && !isOwnerControl)
-      if (useProactiveGate) {
-        const recordAmbient = () => {
-          const groupCtx = deps.groupContext?.()
-          if (groupCtx) ambient.record(channel, session, groupCtx.maxMessages)
+
+      // Check global group rate limit (covers both passive @bot and proactive replies) before rolling probability.
+      if (rateLimit && !isOwnerControl) {
+        const ownerBypass = rateLimit.exemptOwner && await checkOwner()
+        if (!ownerBypass && isGroupRateLimited(channel, rateLimit, getNow())) {
+          recordAmbient()
+          return next()
         }
+      }
+
+      if (atSelf) {
+        // Explicit @bot mention: independent probability (default 1 = always reply), never blocking owner controls.
+        const legacyAtProb = proactive && proactive.includeAt ? proactive.probability : undefined
+        const atProb = deps.atReplyProbability ? deps.atReplyProbability() : (legacyAtProb ?? 1)
+        if (!isOwnerControl && atProb < 1) {
+          if (atProb <= 0 || (session.userId && session.userId === session.selfId)) {
+            recordAmbient()
+            return next()
+          }
+          if ((controlText && controlText.startsWith('/')) || channelSessionsOf(channel).some(item => !!item.turn)) {
+            recordAmbient()
+            return next()
+          }
+          if (ownerOnly && !(await checkOwner())) {
+            recordAmbient()
+            return next()
+          }
+          const roll = (deps.random ?? Math.random)()
+          if (roll >= atProb) {
+            recordAmbient()
+            return next()
+          }
+        }
+      } else {
         if (!proactive || proactive.probability <= 0 || (session.userId && session.userId === session.selfId)) {
           recordAmbient()
           return next()
@@ -965,7 +1054,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
           recordAmbient()
           return next()
         }
-        const now = Date.now()
+        const now = getNow()
         const lastAt = lastProactiveAt.get(channel) ?? 0
         if (proactive.cooldown > 0 && now - lastAt < proactive.cooldown) {
           recordAmbient()
@@ -976,7 +1065,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
           recordAmbient()
           return next()
         }
-        proactiveTurn = !atSelf
+        proactiveTurn = true
         lastProactiveAt.set(channel, now)
       }
     }
@@ -1045,6 +1134,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     if (!rawContent) return next()
 
     const dispatchToAgent = () => {
+      if (isGroup) recordGroupReply(channel, getNow())
       let content = isGroup && !ownerOnly ? prefixSender(rawContent, session, ownerFlag) : rawContent
       if (proactiveTurn) {
         content = prependTextBlock(content, '[群聊主动发言：对方并未 @ 你，请结合群聊上下文简短自然地接话回应]')

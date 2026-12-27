@@ -9,7 +9,7 @@ import { OwnerNotesStore } from './agent/owner-notes.js'
 import { DEFAULT_SYSTEM_PROMPT, mergeLegacyPersona, systemPrompt } from './agent/prompt.js'
 import { BackgroundTaskManager } from './agent/tasks.js'
 import { ApprovalGate } from './chat/approval.js'
-import { registerChat, type GroupContextConfig, type ProactiveReplyConfig } from './chat/index.js'
+import { registerChat, type GroupContextConfig, type GroupRateLimitConfig, type ProactiveReplyConfig } from './chat/index.js'
 import { classifyMeaninglessMessage } from './chat/meaningless.js'
 import { Owners } from './chat/owners.js'
 import { setupTools, type DefaultToolPolicy, type ToolSettings } from './tools-service/index.js'
@@ -68,7 +68,9 @@ export interface Config {
   ownerOnly: boolean
   nonOwnerReadonly: boolean
   allowGroups: boolean
+  atReplyProbability: number
   proactiveReply: ProactiveReplyConfig
+  groupRateLimit: GroupRateLimitConfig
   groupContext: GroupContextConfig
   muteMeaningless: MuteMeaninglessConfig
   advanced: AdvancedConfig
@@ -103,6 +105,9 @@ const DEFAULT_QUEUE_NOTICE = '已收到，会在下一步一并处理'
 const DEFAULT_GROUP_CONTEXT_MAX = 30
 const DEFAULT_PROACTIVE_PROBABILITY = 0.1
 const DEFAULT_PROACTIVE_COOLDOWN = 60_000
+const DEFAULT_RATE_LIMIT_COOLDOWN = 0
+const DEFAULT_RATE_LIMIT_MAX_REPLIES = 5
+const DEFAULT_RATE_LIMIT_WINDOW = 600_000
 const DEFAULT_MUTE_MEANINGLESS_DURATION = 600_000
 export const DEFAULT_MUTE_MEANINGLESS_PROMPT = [
   '严格模式：仅放行「技术性问题」或「有明确诉求、能切实帮助解决实际问题」的提问（例如编程开发、报错排查、运维配置、软件与框架使用、学习/工作疑难、看图或引用上下文解决具体问题等）。',
@@ -132,10 +137,19 @@ const ProactiveReplySchema: Schema<ProactiveReplyConfig> = Schema.union([
   Schema.const(false).description('关闭'),
   Schema.object({
     probability: Schema.number().min(0.01).max(1).step(0.01).role('slider').default(DEFAULT_PROACTIVE_PROBABILITY).description('收到非 @ 群消息时的主动发言概率'),
-    cooldown: Schema.natural().role('ms').default(DEFAULT_PROACTIVE_COOLDOWN).description('同一群聊两次主动发言的最小冷却间隔（0 表示不限）'),
-    includeAt: Schema.boolean().default(false).description('@ 机器人时也按同样概率和冷却随机回复（不保证必回；主人控制命令不受影响）'),
+    cooldown: Schema.natural().role('ms').default(DEFAULT_PROACTIVE_COOLDOWN).description('主动发言最小间隔（0 表示不限）'),
   }),
 ]).default(false).description('群聊中无需 @ 机器人按概率主动发言')
+
+const GroupRateLimitSchema: Schema<GroupRateLimitConfig> = Schema.union([
+  Schema.const(false).description('关闭'),
+  Schema.object({
+    cooldown: Schema.natural().role('ms').default(DEFAULT_RATE_LIMIT_COOLDOWN).description('同一群聊任意两次回复的最小间隔（0 表示不限）'),
+    maxReplies: Schema.natural().default(DEFAULT_RATE_LIMIT_MAX_REPLIES).description('时间窗口内同一群聊最多回复次数（0 表示不限）'),
+    window: Schema.natural().role('ms').min(1000).default(DEFAULT_RATE_LIMIT_WINDOW).description('统计最多回复次数的时间窗口（如 10 分钟）'),
+    exemptOwner: Schema.boolean().default(true).description('主人不受群聊频次限制'),
+  }),
+]).default(false).description('群聊发言频次限制（同时控制主动发言与被动 @ 回复）')
 
 const MuteMeaninglessSchema: Schema<MuteMeaninglessConfig> = Schema.union([
   Schema.const(false).description('关闭'),
@@ -177,8 +191,10 @@ export const Config: Schema<Config> = Schema.object({
   systemPrompt: Schema.string().role('harness-system-prompt').default(DEFAULT_SYSTEM_PROMPT).description('系统提示词（已包含内置提示词，可直接修改、删减或替换；支持 {{workspace}}、{{readonlyDirs}} 占位符，留空恢复默认）'),
   ownerOnly: Schema.boolean().role('harness-owner-only').default(true).description('仅响应主人消息'),
   nonOwnerReadonly: Schema.boolean().role('harness-non-owner-readonly').default(true).description('非主人仅允许调用只读工具'),
-  allowGroups: Schema.boolean().default(false).description('允许群聊触发（@机器人）'),
+  allowGroups: Schema.boolean().default(false).description('允许群聊触发'),
+  atReplyProbability: Schema.number().min(0).max(1).step(0.01).role('slider').default(1).description('群聊被 @ 时的回复概率（100% 必回，0% 不响应普通 @；主人控制命令始终生效）'),
   proactiveReply: ProactiveReplySchema,
+  groupRateLimit: GroupRateLimitSchema,
   groupContext: GroupContextSchema,
   muteMeaningless: MuteMeaninglessSchema,
   advanced: AdvancedSchema,
@@ -210,10 +226,15 @@ function normalizeConfig(raw?: RawConfig): Config {
       ? { text: typeof rawQueue.text === 'string' ? rawQueue.text : DEFAULT_QUEUE_NOTICE }
       : defaults.advanced.queueNotice
   const rawProactive = raw?.proactiveReply as unknown
+  const legacyIncludeAt = Boolean(
+    rawProactive
+    && typeof rawProactive === 'object'
+    && (rawProactive as { includeAt?: unknown }).includeAt,
+  )
   const proactiveReply: ProactiveReplyConfig = rawProactive === false
     ? false
     : rawProactive === true
-      ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN, includeAt: false }
+      ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
       : rawProactive && typeof rawProactive === 'object'
         ? {
             probability: typeof (rawProactive as { probability?: unknown }).probability === 'number'
@@ -225,9 +246,42 @@ function normalizeConfig(raw?: RawConfig): Config {
               && (rawProactive as { cooldown: number }).cooldown >= 0
               ? Math.floor((rawProactive as { cooldown: number }).cooldown)
               : DEFAULT_PROACTIVE_COOLDOWN,
-            includeAt: Boolean((rawProactive as { includeAt?: unknown }).includeAt),
           }
         : defaults.proactiveReply
+  const rawAtProb = raw?.atReplyProbability
+  const atReplyProbability = typeof rawAtProb === 'number' && Number.isFinite(rawAtProb)
+    ? Math.min(1, Math.max(0, rawAtProb))
+    : (legacyIncludeAt && proactiveReply ? proactiveReply.probability : 1)
+  const rawRateLimit = raw?.groupRateLimit as unknown
+  const groupRateLimit: GroupRateLimitConfig = rawRateLimit === false
+    ? false
+    : rawRateLimit === true
+      ? {
+          cooldown: DEFAULT_RATE_LIMIT_COOLDOWN,
+          maxReplies: DEFAULT_RATE_LIMIT_MAX_REPLIES,
+          window: DEFAULT_RATE_LIMIT_WINDOW,
+          exemptOwner: true,
+        }
+      : rawRateLimit && typeof rawRateLimit === 'object'
+        ? {
+            cooldown: typeof (rawRateLimit as { cooldown?: unknown }).cooldown === 'number'
+              && Number.isFinite((rawRateLimit as { cooldown: number }).cooldown)
+              && (rawRateLimit as { cooldown: number }).cooldown >= 0
+              ? Math.floor((rawRateLimit as { cooldown: number }).cooldown)
+              : DEFAULT_RATE_LIMIT_COOLDOWN,
+            maxReplies: typeof (rawRateLimit as { maxReplies?: unknown }).maxReplies === 'number'
+              && Number.isFinite((rawRateLimit as { maxReplies: number }).maxReplies)
+              && (rawRateLimit as { maxReplies: number }).maxReplies >= 0
+              ? Math.floor((rawRateLimit as { maxReplies: number }).maxReplies)
+              : DEFAULT_RATE_LIMIT_MAX_REPLIES,
+            window: typeof (rawRateLimit as { window?: unknown }).window === 'number'
+              && Number.isFinite((rawRateLimit as { window: number }).window)
+              && (rawRateLimit as { window: number }).window >= 1000
+              ? Math.floor((rawRateLimit as { window: number }).window)
+              : DEFAULT_RATE_LIMIT_WINDOW,
+            exemptOwner: (rawRateLimit as { exemptOwner?: unknown }).exemptOwner !== false,
+          }
+        : defaults.groupRateLimit
   const rawGroupCtx = raw?.groupContext as unknown
   const groupContext: GroupContextConfig = rawGroupCtx === false
     ? false
@@ -273,7 +327,9 @@ function normalizeConfig(raw?: RawConfig): Config {
     ownerOnly: raw?.ownerOnly ?? defaults.ownerOnly,
     nonOwnerReadonly: raw?.nonOwnerReadonly ?? defaults.nonOwnerReadonly,
     allowGroups: raw?.allowGroups ?? defaults.allowGroups,
+    atReplyProbability,
     proactiveReply,
+    groupRateLimit,
     groupContext,
     muteMeaningless,
     advanced: {
@@ -535,7 +591,9 @@ export async function apply(ctx: Context, raw?: RawConfig) {
     model: modelLabel,
     ownerOnly: () => state.current.ownerOnly,
     allowGroups: () => state.current.allowGroups,
+    atReplyProbability: () => state.current.atReplyProbability,
     proactiveReply: () => state.current.proactiveReply,
+    groupRateLimit: () => state.current.groupRateLimit,
     groupContext: () => state.current.groupContext,
     muteMeaningless: () => state.current.muteMeaningless,
     classifyMeaningless: (content, rulePrompt, context) => classifyMeaninglessMessage(

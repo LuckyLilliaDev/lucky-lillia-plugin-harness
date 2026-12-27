@@ -592,7 +592,10 @@ describe('chat/index (registerChat)', () => {
       ownerOnly?: boolean
       allowGroups?: boolean
       queueNotice?: () => string
+      atReplyProbability?: () => number
       proactiveReply?: () => false | { probability: number; cooldown: number; includeAt?: boolean }
+      groupRateLimit?: () => false | { cooldown: number; maxReplies: number; window: number; exemptOwner: boolean }
+      now?: () => number
       muteMeaningless?: () => false | { mute: boolean; duration: number; notify?: boolean; prompt?: string }
       random?: () => number
     } = {},
@@ -686,7 +689,10 @@ describe('chat/index (registerChat)', () => {
       model: () => 'fake/fake-model',
       ownerOnly: () => options.ownerOnly ?? true,
       allowGroups: () => options.allowGroups ?? false,
+      atReplyProbability: options.atReplyProbability,
       proactiveReply: options.proactiveReply,
+      groupRateLimit: options.groupRateLimit,
+      now: options.now,
       muteMeaningless: options.muteMeaningless,
       random: options.random,
       queueNotice: options.queueNotice,
@@ -1338,39 +1344,121 @@ describe('chat/index (registerChat)', () => {
     expect(env.scripted.received).toHaveLength(1)
   })
 
-  it('applies probability and cooldown to group @bot mentions when includeAt is enabled while preserving owner controls', async () => {
-    const rolls = [0.85, 0.1, 0.01]
+  it('applies independent atReplyProbability to group @bot mentions even when proactiveReply is off while preserving owner controls', async () => {
+    const rolls = [0.85, 0.1]
     let idx = 0
     const env = await setupChatEnv([
       { text: '随机回你一句' },
     ], {
       allowGroups: true,
       ownerOnly: false,
-      proactiveReply: () => ({ probability: 0.25, cooldown: 60_000, includeAt: true }),
+      atReplyProbability: () => 0.25,
+      proactiveReply: () => false,
       random: () => rolls[idx++] ?? 0.99,
     })
 
-    // 1. Roll 0.85 >= 0.25 -> @bot mention is skipped
+    // 1. Roll 0.85 >= 0.25 -> @bot mention is skipped even with proactiveReply disabled
     await env.bot.receive('<at id="bot"/> 叫你一下', { userId: 'u1', guildId: 'g-at' })
     expect(env.scripted.received).toHaveLength(0)
 
-    // 2. Owner control command (`@bot /new`) still works regardless of probability
+    // 2. Non-@ message is ignored because proactiveReply is false
+    await env.bot.receive('普通群聊消息', { userId: 'u1', guildId: 'g-at' })
+    expect(env.scripted.received).toHaveLength(0)
+
+    // 3. Owner control command (`@bot /new`) still works regardless of atReplyProbability
     await env.bot.receive('<at id="bot"/> /new', { userId: 'owner1', guildId: 'g-at' })
     await waitFor(() => env.bot.sent.some(m => m.content.includes('已开启新会话')))
     expect(env.scripted.received).toHaveLength(0)
 
-    // 3. Roll 0.1 < 0.25 -> @bot mention triggers normally (without the "对方并未 @ 你" proactive prefix)
+    // 4. Roll 0.1 < 0.25 -> @bot mention triggers normally (without the "对方并未 @ 你" proactive prefix)
     await env.bot.receive('<at id="bot"/> 这次回我吗', { userId: 'u1', name: '群友1', guildId: 'g-at' })
     await env.manager.idle()
     await waitFor(() => env.bot.sent.some(m => m.content.includes('随机回你一句')))
     const promptMsg = env.scripted.received[0].messages.find(m => m.role === 'user')!.content as string
     expect(promptMsg).not.toContain('对方并未 @ 你')
     expect(promptMsg).toContain('这次回我吗')
+  })
 
-    // 4. Subsequent @bot mention within cooldown is skipped even when roll < probability
-    await env.bot.receive('<at id="bot"/> 紧接着再叫一次', { userId: 'u2', guildId: 'g-at' })
+  it('enforces global groupRateLimit across both passive @bot and proactive replies, with window expiry and owner exemption', async () => {
+    let clock = 1_000_000
+    const env = await setupChatEnv([
+      { text: '第1次被动回复' },
+      { text: '第2次主动回复' },
+      { text: '主人豁免回复' },
+      { text: '窗口过期后回复' },
+    ], {
+      allowGroups: true,
+      ownerOnly: false,
+      proactiveReply: () => ({ probability: 1, cooldown: 0 }),
+      groupRateLimit: () => ({ cooldown: 0, maxReplies: 2, window: 60_000, exemptOwner: true }),
+      now: () => clock,
+      random: () => 0.01,
+    })
+
+    // 1. Passive @bot reply (count = 1/2)
+    await env.bot.receive('<at id="bot"/> 问题一', { userId: 'u1', guildId: 'g-rl' })
     await env.manager.idle()
     expect(env.scripted.received).toHaveLength(1)
+
+    // 2. Proactive non-@ reply shares the same group quota (count = 2/2)
+    clock += 1000
+    await env.bot.receive('随便聊聊', { userId: 'u2', guildId: 'g-rl' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(2)
+
+    // 3. Both passive @bot and proactive non-@ from regular members are now blocked by maxReplies=2
+    clock += 1000
+    await env.bot.receive('<at id="bot"/> 问题二应该被限频', { userId: 'u1', guildId: 'g-rl' })
+    await env.bot.receive('非@也应该被限频', { userId: 'u3', guildId: 'g-rl' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(2)
+
+    // 4. Owner bypasses when exemptOwner=true
+    clock += 1000
+    await env.bot.receive('<at id="bot"/> 主人不受限', { userId: 'owner1', guildId: 'g-rl' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(3)
+
+    // 5. After sliding window passes (60s), regular member passive @bot works again
+    clock += 65_000
+    await env.bot.receive('<at id="bot"/> 冷却窗口已过', { userId: 'u1', guildId: 'g-rl' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(4)
+  })
+
+  it('enforces groupRateLimit cooldown on passive @bot and still allows owner control commands when exemptOwner is false', async () => {
+    let clock = 2_000_000
+    const env = await setupChatEnv([
+      { text: '首条回复' },
+      { text: '间隔后回复' },
+    ], {
+      allowGroups: true,
+      ownerOnly: false,
+      groupRateLimit: () => ({ cooldown: 30_000, maxReplies: 0, window: 600_000, exemptOwner: false }),
+      now: () => clock,
+    })
+
+    // 1. First @bot reply succeeds
+    await env.bot.receive('<at id="bot"/> 第一条', { userId: 'owner1', guildId: 'g-cd' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(1)
+
+    // 2. Second @bot within 30s cooldown is blocked even for owner when exemptOwner=false
+    clock += 10_000
+    await env.bot.receive('<at id="bot"/> 间隔不够', { userId: 'owner1', guildId: 'g-cd' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(1)
+
+    // 3. Owner control command (`/new`) is never blocked by rate limit
+    await env.bot.receive('<at id="bot"/> /new', { userId: 'owner1', guildId: 'g-cd' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已开启新会话')))
+    expect(env.scripted.received).toHaveLength(1)
+
+    // 4. After 30s cooldown elapses, @bot works again
+    clock += 25_000
+    await env.bot.receive('<at id="bot"/> 间隔到了', { userId: 'u1', guildId: 'g-cd' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(2)
   })
 })
 
