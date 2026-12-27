@@ -772,7 +772,7 @@ function HarnessPage() {
                         checked: !!proactiveConfig,
                         onChange: next => patch({
                           proactiveReply: next
-                            ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
+                            ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN, includeAt: false }
                             : false,
                         }),
                       }),
@@ -807,6 +807,14 @@ function HarnessPage() {
                             }),
                           }),
                         ),
+                        h(SwitchRow, {
+                          label: '@ 机器人也按概率随机回复',
+                          hint: '开启后群内 @ 机器人不再必回，与普通群消息共用上述概率和冷却（主人的停止/新会话/审批命令不受影响）',
+                          checked: Boolean(proactiveConfig.includeAt),
+                          onChange: includeAt => patch({
+                            proactiveReply: { ...proactiveConfig, includeAt },
+                          }),
+                        }),
                       ),
                     ),
 

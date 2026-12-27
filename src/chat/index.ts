@@ -17,7 +17,7 @@ import { formatDuration, type AutoMuteSetting } from '../tools/bots/index.js'
 import { errorText } from '../tools-service/index.js'
 
 export type GroupContextConfig = false | { maxMessages: number }
-export type ProactiveReplyConfig = false | { probability: number; cooldown: number }
+export type ProactiveReplyConfig = false | { probability: number; cooldown: number; includeAt?: boolean }
 
 export interface ChatDeps {
   manager: SessionManager
@@ -939,12 +939,19 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
     if (isGroup) {
       if (!(deps.allowGroups?.() ?? false)) return next()
       const atSelf = Boolean(session.stripped.atSelf || hasAtSelf(session.elements ?? [], session.selfId))
-      if (!atSelf) {
+      const proactive = deps.proactiveReply?.()
+      const isOwnerControl = Boolean(
+        atSelf
+        && controlText
+        && (parseStopReply(controlText) || parseNewSessionReply(controlText))
+        && await checkOwner(),
+      )
+      const useProactiveGate = !atSelf || (Boolean(proactive && proactive.includeAt) && !isOwnerControl)
+      if (useProactiveGate) {
         const recordAmbient = () => {
           const groupCtx = deps.groupContext?.()
           if (groupCtx) ambient.record(channel, session, groupCtx.maxMessages)
         }
-        const proactive = deps.proactiveReply?.()
         if (!proactive || proactive.probability <= 0 || (session.userId && session.userId === session.selfId)) {
           recordAmbient()
           return next()
@@ -969,7 +976,7 @@ export function registerChat(ctx: Context, deps: ChatDeps) {
           recordAmbient()
           return next()
         }
-        proactiveTurn = true
+        proactiveTurn = !atSelf
         lastProactiveAt.set(channel, now)
       }
     }

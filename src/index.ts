@@ -133,6 +133,7 @@ const ProactiveReplySchema: Schema<ProactiveReplyConfig> = Schema.union([
   Schema.object({
     probability: Schema.number().min(0.01).max(1).step(0.01).role('slider').default(DEFAULT_PROACTIVE_PROBABILITY).description('收到非 @ 群消息时的主动发言概率'),
     cooldown: Schema.natural().role('ms').default(DEFAULT_PROACTIVE_COOLDOWN).description('同一群聊两次主动发言的最小冷却间隔（0 表示不限）'),
+    includeAt: Schema.boolean().default(false).description('@ 机器人时也按同样概率和冷却随机回复（不保证必回；主人控制命令不受影响）'),
   }),
 ]).default(false).description('群聊中无需 @ 机器人按概率主动发言')
 
@@ -212,7 +213,7 @@ function normalizeConfig(raw?: RawConfig): Config {
   const proactiveReply: ProactiveReplyConfig = rawProactive === false
     ? false
     : rawProactive === true
-      ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN }
+      ? { probability: DEFAULT_PROACTIVE_PROBABILITY, cooldown: DEFAULT_PROACTIVE_COOLDOWN, includeAt: false }
       : rawProactive && typeof rawProactive === 'object'
         ? {
             probability: typeof (rawProactive as { probability?: unknown }).probability === 'number'
@@ -224,6 +225,7 @@ function normalizeConfig(raw?: RawConfig): Config {
               && (rawProactive as { cooldown: number }).cooldown >= 0
               ? Math.floor((rawProactive as { cooldown: number }).cooldown)
               : DEFAULT_PROACTIVE_COOLDOWN,
+            includeAt: Boolean((rawProactive as { includeAt?: unknown }).includeAt),
           }
         : defaults.proactiveReply
   const rawGroupCtx = raw?.groupContext as unknown

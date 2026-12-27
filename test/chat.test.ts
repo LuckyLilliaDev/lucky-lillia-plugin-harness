@@ -592,7 +592,7 @@ describe('chat/index (registerChat)', () => {
       ownerOnly?: boolean
       allowGroups?: boolean
       queueNotice?: () => string
-      proactiveReply?: () => false | { probability: number; cooldown: number }
+      proactiveReply?: () => false | { probability: number; cooldown: number; includeAt?: boolean }
       muteMeaningless?: () => false | { mute: boolean; duration: number; notify?: boolean; prompt?: string }
       random?: () => number
     } = {},
@@ -1334,6 +1334,41 @@ describe('chat/index (registerChat)', () => {
 
     // 4. Immediately sending another message in the same group is blocked by 60s cooldown
     await env.bot.receive('再说一句', { userId: 'u2', guildId: 'g-pro' })
+    await env.manager.idle()
+    expect(env.scripted.received).toHaveLength(1)
+  })
+
+  it('applies probability and cooldown to group @bot mentions when includeAt is enabled while preserving owner controls', async () => {
+    const rolls = [0.85, 0.1, 0.01]
+    let idx = 0
+    const env = await setupChatEnv([
+      { text: '随机回你一句' },
+    ], {
+      allowGroups: true,
+      ownerOnly: false,
+      proactiveReply: () => ({ probability: 0.25, cooldown: 60_000, includeAt: true }),
+      random: () => rolls[idx++] ?? 0.99,
+    })
+
+    // 1. Roll 0.85 >= 0.25 -> @bot mention is skipped
+    await env.bot.receive('<at id="bot"/> 叫你一下', { userId: 'u1', guildId: 'g-at' })
+    expect(env.scripted.received).toHaveLength(0)
+
+    // 2. Owner control command (`@bot /new`) still works regardless of probability
+    await env.bot.receive('<at id="bot"/> /new', { userId: 'owner1', guildId: 'g-at' })
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('已开启新会话')))
+    expect(env.scripted.received).toHaveLength(0)
+
+    // 3. Roll 0.1 < 0.25 -> @bot mention triggers normally (without the "对方并未 @ 你" proactive prefix)
+    await env.bot.receive('<at id="bot"/> 这次回我吗', { userId: 'u1', name: '群友1', guildId: 'g-at' })
+    await env.manager.idle()
+    await waitFor(() => env.bot.sent.some(m => m.content.includes('随机回你一句')))
+    const promptMsg = env.scripted.received[0].messages.find(m => m.role === 'user')!.content as string
+    expect(promptMsg).not.toContain('对方并未 @ 你')
+    expect(promptMsg).toContain('这次回我吗')
+
+    // 4. Subsequent @bot mention within cooldown is skipped even when roll < probability
+    await env.bot.receive('<at id="bot"/> 紧接着再叫一次', { userId: 'u2', guildId: 'g-at' })
     await env.manager.idle()
     expect(env.scripted.received).toHaveLength(1)
   })
